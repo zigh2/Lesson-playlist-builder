@@ -23,8 +23,8 @@ from functools import lru_cache
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QRectF, QPointF, Signal
-from PySide6.QtGui import QBrush, QColor, QPen, QFont, QPainter, QFontMetricsF, QKeySequence, QPixmap
+from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QEvent
+from PySide6.QtGui import QBrush, QColor, QPen, QFont, QPainter, QFontMetricsF, QKeySequence, QPixmap, QCursor
 from PySide6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsObject, QGraphicsItem,
     QWidget, QVBoxLayout, QSizePolicy, QMenu,
@@ -36,7 +36,7 @@ from models import GridSnapshot, PieceSnap, OverrideSnapshot
 DAY_LABEL_WIDTH = 190
 HEADER_HEIGHT = 40
 DEFAULT_CELL_HEIGHT = 34
-MIN_CELL_HEIGHT = 14
+MIN_CELL_HEIGHT = 10
 MAX_CELL_HEIGHT = 110
 MIN_CELL_WIDTH = 26
 MAX_UNDO = 50
@@ -81,6 +81,81 @@ _UNSET = object()
 def _fmt_hm(total_minutes: int) -> str:
     total_minutes = total_minutes % (24 * 60)
     return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
+
+
+# ---------------------------------------------------------------------------
+# اسم السلسلة داخل القطعة: نص أفقي يلتف على المواد (السطر الأول على أول مادة، ثم الثانية...)
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=8192)
+def _wrap_lines(name: str, widths: Tuple[int, ...], px: int) -> Tuple[str, ...]:
+    """يقسم الاسم إلى أسطر؛ السطر i يتسع لعرض widths[i] بكسل. الفائض في آخر سطر يُختصر بـ …"""
+    n = len(widths)
+    if n == 0 or not name:
+        return ()
+    f = QFont()
+    f.setPixelSize(px)
+    fm = QFontMetricsF(f)
+    queue = name.split()
+    lines: List[str] = []
+    while queue and len(lines) < n:
+        avail = max(widths[len(lines)], 1)
+        cur = ""
+        while queue:
+            cand = queue[0] if not cur else cur + " " + queue[0]
+            if fm.horizontalAdvance(cand) <= avail:
+                cur = cand
+                queue.pop(0)
+            else:
+                break
+        if not cur:  # كلمة وحدها أعرض من السطر: تُقصّ
+            word = queue.pop(0)
+            k = len(word)
+            while k > 1 and fm.horizontalAdvance(word[:k]) > avail:
+                k -= 1
+            cur = word[:k]
+            if word[k:]:
+                queue.insert(0, word[k:])
+        lines.append(cur)
+    if queue and lines:
+        merged = lines[-1] + " " + " ".join(queue)
+        lines[-1] = fm.elidedText(merged, Qt.ElideRight, max(widths[len(lines) - 1], 1))
+    return tuple(lines)
+
+
+_NAME_SHADOW = QColor(0, 0, 0, 150)
+_NAME_PAD = 4
+
+
+def name_pixel_size(cw: float, ch: float) -> int:
+    """حجم الخط بالبكسل: يتناسب مع ارتفاع الصف (فيكبر ويصغر مع Ctrl+عجلة الفأرة)."""
+    return int(round(max(0.0, min(ch * 0.42, cw * 0.30, 40.0))))
+
+
+def draw_series_name(painter: QPainter, name: str, row_widths: List[int], max_w: int,
+                     cw: float, ch: float):
+    """يرسم اسم السلسلة أفقياً داخل صفوف القطعة (محاذاة لليمين، السطر i داخل الصف i)."""
+    px = name_pixel_size(cw, ch)
+    if px < 7 or not row_widths:
+        return
+    widths = tuple(int(rw * cw - 2 * _NAME_PAD) for rw in row_widths)
+    lines = _wrap_lines(name, widths, px)
+    if not lines:
+        return
+    painter.save()
+    f = QFont()
+    f.setPixelSize(px)
+    painter.setFont(f)
+    painter.setLayoutDirection(Qt.RightToLeft)
+    flags = int(Qt.AlignRight | Qt.AlignVCenter | Qt.TextSingleLine)
+    for i, line in enumerate(lines):
+        row_w = row_widths[i]
+        x0 = (max_w - row_w) * cw
+        rect = QRectF(x0 + _NAME_PAD, i * ch + 1, row_w * cw - 2 * _NAME_PAD, ch - 2)
+        painter.setPen(_NAME_SHADOW)
+        painter.drawText(rect.translated(1, 1), flags, line)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(rect, flags, line)
+    painter.restore()
 
 
 def cells_for_duration(duration_seconds: Optional[float], slot_seconds: float) -> int:
@@ -302,18 +377,7 @@ class SeriesPieceItem(QGraphicsObject):
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(QRectF(0, 0, full_w, ch * self.n_cells), 4, 4)
 
-        if ch >= 14 and full_w >= 18:
-            painter.setPen(QPen(QColor("#ffffff")))
-            font = QFont()
-            font.setPointSizeF(max(6.5, min(9.5, ch * 0.30)))
-            painter.setFont(font)
-            total_h = ch * self.n_cells
-            painter.save()
-            painter.translate(full_w * 0.5 + 5, total_h - 4)
-            painter.rotate(-90)
-            text_rect = QRectF(0, -full_w * 0.5, total_h - 8, full_w)
-            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self.series.display_name)
-            painter.restore()
+        draw_series_name(painter, self.series.display_name, self.row_widths, max_w, cw, ch)
 
     # -- الموضع ------------------------------------------------------------
     def snap_to(self, row: int, col: int):
@@ -386,8 +450,17 @@ class SeriesPieceItem(QGraphicsObject):
 
 
 # ---------------------------------------------------------------------------
+HOVER_STRONG = QColor(76, 110, 245, 205)     # تظليل واضح خارج الجدول (الرؤوس والتواريخ)
+SELECT_STRONG = QColor(245, 159, 0, 235)
+HOVER_LIGHT = QColor(255, 255, 255, 28)      # تظليل خفيف داخل الجدول
+SELECT_LIGHT = QColor(245, 159, 0, 42)
+
+
 class _TimeHeaderView(QGraphicsView):
     """رأس ثابت أعلى الشبكة يعرض بداية/نهاية كل عمود، بلا أي تمرير، ومتصل بصرياً بالجدول تماماً."""
+
+    col_hovered = Signal(int)   # العمود تحت الفأرة (-1 = لا شيء)
+    col_clicked = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -400,10 +473,66 @@ class _TimeHeaderView(QGraphicsView):
         self.setStyleSheet("border: none; margin: 0px; padding: 0px;")
         self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.setRenderHint(QPainter.Antialiasing, True)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self._cols = 0
+        self._cw = 1.0
+        self._hover_col = -1
+        self._sel_col = -1
+        self._hl_items: list = []
+        self._last_hover = -1
+
+    def set_highlight(self, hover_col: int, sel_col: int):
+        self._hover_col, self._sel_col = hover_col, sel_col
+        self._draw_highlight()
+
+    def _draw_highlight(self):
+        scene = self.scene()
+        for it in self._hl_items:
+            try:
+                scene.removeItem(it)
+            except RuntimeError:
+                pass
+        self._hl_items = []
+        for col, color in ((self._hover_col, HOVER_STRONG), (self._sel_col, SELECT_STRONG)):
+            if 0 <= col < self._cols:
+                x = (self._cols - 1 - col) * self._cw
+                it = scene.addRect(x, 0, self._cw, HEADER_HEIGHT, QPen(Qt.NoPen), QBrush(color))
+                it.setZValue(-1 if color is HOVER_STRONG else -0.5)
+                self._hl_items.append(it)
+
+    def _col_at(self, pos) -> int:
+        x = self.mapToScene(pos).x()
+        if 0 <= x < self._cols * self._cw:
+            return self._cols - 1 - int(x // self._cw)
+        return -1
+
+    def mouseMoveEvent(self, event):
+        c = self._col_at(event.position().toPoint())
+        if c != self._last_hover:
+            self._last_hover = c
+            self.col_hovered.emit(c)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            c = self._col_at(event.position().toPoint())
+            if c >= 0:
+                self.col_clicked.emit(c)
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event):
+        if self._last_hover != -1:
+            self._last_hover = -1
+            self.col_hovered.emit(-1)
+        super().leaveEvent(event)
 
     def rebuild(self, cols: int, cell_width: float, slot_minutes: int, day_start_minutes: int):
         scene = self.scene()
+        self._hl_items = []
         scene.clear()
+        self._cols, self._cw = cols, cell_width
         grid_w = cols * cell_width
         total_w = grid_w + DAY_LABEL_WIDTH  # نفس عرض الشبكة الرئيسية تماماً (تحجز مساحة عمود التسميات)
         scene.setSceneRect(0, 0, total_w, HEADER_HEIGHT)
@@ -429,6 +558,167 @@ class _TimeHeaderView(QGraphicsView):
             scene.addLine(x, 0, x, HEADER_HEIGHT, QPen(BG_LINE_COLOR))
         scene.addLine(grid_w, 0, grid_w, HEADER_HEIGHT, QPen(BG_LINE_COLOR))
         self.setFixedWidth(int(total_w) + 2)
+        self._draw_highlight()
+
+
+class _LineHoverMixin:
+    """
+    تظليل السطر/العمود تحت الفأرة (خفيف داخل الجدول، واضح على التاريخ والرأس)،
+    وتحديد سطر أو عمود بالنقر على تاريخه/رأسه، ونشر معلومات للوحة الجانبية:
+      hover_series_changed(اسم السلسلة تحت الفأرة) ، line_info_changed(عنوان, [سلاسل السطر/العمود المحدد]).
+    تحتاج الأصناف المستخدمة إلى: header, main_view, cell_width, cell_height, _hl_dims(),
+    _hl_series_at(row, col), _hl_entries(kind, idx), _hl_title(kind, idx).
+    """
+
+    def _hl_init(self):
+        self._hv_row = -1
+        self._hv_col = -1
+        self._hv_in_label = False
+        self._hv_in_head = False
+        self._sel_line = None          # ("row" | "col", index)
+        self._ov_items: dict = {}
+        self._last_hover_name = None
+        self._last_info = None
+        self.header.col_hovered.connect(self._hl_on_header_hover)
+        self.header.col_clicked.connect(self._hl_on_header_click)
+        self.main_view.verticalScrollBar().valueChanged.connect(lambda *_: self.hl_refresh_from_cursor())
+
+    # ---- المؤشر ----
+    def hl_refresh_from_cursor(self):
+        mv = self.main_view
+        vp = mv.viewport()
+        pos = vp.mapFromGlobal(QCursor.pos())
+        if vp.rect().contains(pos) and vp.underMouse():
+            self.hl_mouse_moved(mv.mapToScene(pos))
+
+    def hl_mouse_moved(self, scene_pos):
+        rows, cols = self._hl_dims()
+        cw, ch = self.cell_width, self.cell_height
+        grid_w = cols * cw
+        x, y = scene_pos.x(), scene_pos.y()
+        r = int(y // ch) if 0 <= y < rows * ch else -1
+        c = -1
+        in_label = False
+        if r >= 0:
+            if 0 <= x < grid_w:
+                c = cols - 1 - int(x // cw)
+            elif grid_w <= x < grid_w + DAY_LABEL_WIDTH:
+                in_label = True
+            else:
+                r = -1
+        self._hl_set_hover(r, c, in_label, False)
+
+    def hl_mouse_left(self):
+        self._hl_set_hover(-1, -1, False, False)
+
+    def hl_click_at(self, scene_pos):
+        """نقر على عمود التواريخ يحدّد السطر (والنقر عليه ثانية يلغي التحديد)."""
+        rows, cols = self._hl_dims()
+        x, y = scene_pos.x(), scene_pos.y()
+        if cols * self.cell_width <= x < cols * self.cell_width + DAY_LABEL_WIDTH and 0 <= y < rows * self.cell_height:
+            self._hl_toggle_select("row", int(y // self.cell_height))
+
+    def _hl_on_header_hover(self, col: int):
+        if col >= 0:
+            self._hl_set_hover(-1, col, False, True)
+        elif self._hv_in_head:
+            self._hl_set_hover(-1, -1, False, False)
+
+    def _hl_on_header_click(self, col: int):
+        self._hl_toggle_select("col", col)
+
+    def _hl_toggle_select(self, kind: str, idx: int):
+        self._sel_line = None if self._sel_line == (kind, idx) else (kind, idx)
+        self._hl_apply()
+
+    def clear_line_selection(self):
+        self._sel_line = None
+        self._hl_apply()
+
+    def _hl_set_hover(self, r, c, in_label, in_head):
+        state = (r, c, in_label, in_head)
+        if state == (self._hv_row, self._hv_col, self._hv_in_label, self._hv_in_head):
+            return
+        self._hv_row, self._hv_col, self._hv_in_label, self._hv_in_head = state
+        self._hl_apply()
+
+    # ---- التطبيق ----
+    def _hl_apply(self):
+        self._hl_update_overlays()
+        self.header.set_highlight(self._hv_col, self._sel_line[1] if self._sel_line and self._sel_line[0] == "col" else -1)
+        name = ""
+        if self._hv_row >= 0 and self._hv_col >= 0:
+            ser = self._hl_series_at(self._hv_row, self._hv_col)
+            name = ser.display_name if ser is not None else ""
+        if name != self._last_hover_name:
+            self._last_hover_name = name
+            self.hover_series_changed.emit(name)
+        self._hl_emit_info()
+
+    def _hl_effective_line(self):
+        if self._sel_line is not None:
+            return self._sel_line
+        if self._hv_in_label and self._hv_row >= 0:
+            return ("row", self._hv_row)
+        if self._hv_in_head and self._hv_col >= 0:
+            return ("col", self._hv_col)
+        return None
+
+    def _hl_emit_info(self):
+        line = self._hl_effective_line()
+        if line is None:
+            info = ("", [])
+        else:
+            info = (self._hl_title(*line), self._hl_entries(*line))
+        if info != self._last_info:
+            self._last_info = info
+            self.line_info_changed.emit(info[0], info[1])
+
+    def hl_refresh_info(self):
+        """يُستدعى بعد أي تغيير في محتوى اللوحة لتحديث قائمة السلاسل الجانبية."""
+        self._last_info = None
+        if getattr(self, "_sel_line", None) is not None:
+            rows, cols = self._hl_dims()
+            kind, idx = self._sel_line
+            if idx >= (rows if kind == "row" else cols):
+                self._sel_line = None
+        self._hl_emit_info()
+
+    def _hl_update_overlays(self):
+        if not hasattr(self, "_ov_items"):
+            return
+        scene = self.main_view.scene()
+        rows, cols = self._hl_dims()
+        cw, ch = self.cell_width, self.cell_height
+        grid_w = cols * cw
+        total_h = rows * ch
+
+        def item(key, z, color, pen=None):
+            it = self._ov_items.get(key)
+            if it is None:
+                it = scene.addRect(0, 0, 1, 1, pen or QPen(Qt.NoPen), QBrush(color))
+                it.setZValue(z)
+                it.setAcceptedMouseButtons(Qt.NoButton)
+                self._ov_items[key] = it
+            return it
+
+        def show(key, z, color, rect, pen=None):
+            it = item(key, z, color, pen)
+            if rect is None:
+                it.setVisible(False)
+            else:
+                it.setRect(*rect)
+                it.setVisible(True)
+
+        sel_pen = QPen(SELECT_STRONG, 2)
+        hr, hc = self._hv_row, self._hv_col
+        sk, si = self._sel_line if self._sel_line else (None, -1)
+        show("h_row", 30, HOVER_LIGHT, (0, hr * ch, grid_w, ch) if 0 <= hr < rows and not self._hv_in_head else None)
+        show("h_col", 30, HOVER_LIGHT, ((cols - 1 - hc) * cw, 0, cw, total_h) if 0 <= hc < cols and not self._hv_in_label else None)
+        show("h_lab", -6, HOVER_STRONG, (grid_w, hr * ch, DAY_LABEL_WIDTH, ch) if 0 <= hr < rows and not self._hv_in_head else None)
+        show("s_row", 29, SELECT_LIGHT, (0, si * ch, grid_w, ch) if sk == "row" and si < rows else None, sel_pen)
+        show("s_col", 29, SELECT_LIGHT, ((cols - 1 - si) * cw, 0, cw, total_h) if sk == "col" and si < cols else None, sel_pen)
+        show("s_lab", -5.5, SELECT_STRONG, (grid_w, si * ch, DAY_LABEL_WIDTH, ch) if sk == "row" and si < rows else None)
 
 
 class _GridView(QGraphicsView):
@@ -445,26 +735,45 @@ class _GridView(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
 
     def mousePressEvent(self, event):
         self.setFocus(Qt.MouseFocusReason)
+        if event.button() == Qt.LeftButton:
+            self.owner.hl_click_at(self.mapToScene(event.position().toPoint()))
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self.owner.hl_mouse_moved(self.mapToScene(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Leave:
+            self.owner.hl_mouse_left()
+        return super().viewportEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.owner._recompute_layout()
 
     def wheelEvent(self, event):
-        delta = event.angleDelta().y()
-        if delta == 0:
+        """العجلة = تمرير عمودي؛ Ctrl + العجلة = تكبير/تصغير المواد (والخط معها)."""
+        if event.modifiers() & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta:
+                self.owner.zoom(1.15 if delta > 0 else 1 / 1.15)
+            event.accept()
             return
-        factor = 1.15 if delta > 0 else 1 / 1.15
-        self.owner.zoom(factor)
-        event.accept()
+        super().wheelEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             self.owner.remove_selected_pieces(record_undo=True)
+            event.accept()
+            return
+        if event.key() == Qt.Key_Escape:
+            self.owner.clear_line_selection()
             event.accept()
             return
         if event.matches(QKeySequence.Undo):
@@ -475,8 +784,10 @@ class _GridView(QGraphicsView):
 
 
 # ---------------------------------------------------------------------------
-class SeriesGridWidget(QWidget):
+class SeriesGridWidget(_LineHoverMixin, QWidget):
     order_changed = Signal()
+    hover_series_changed = Signal(str)       # اسم السلسلة تحت الفأرة
+    line_info_changed = Signal(str, list)    # (عنوان, سلاسل السطر/العمود المحدد)
     duplicate_warning = Signal(str)   # تحذير: سلسلة تكررت في نفس اليوم بترتيب يدوي
 
     def __init__(
@@ -515,6 +826,8 @@ class SeriesGridWidget(QWidget):
         layout.addWidget(self.main_view, stretch=1)
 
         self.order_changed.connect(self._refresh_conflicts)
+        self._hl_init()
+        self.order_changed.connect(self.hl_refresh_info)
         self._recompute_layout()
 
     # ---------------- حساب الأبعاد المتجاوبة ----------------
@@ -552,6 +865,7 @@ class SeriesGridWidget(QWidget):
         self._redraw_background()
         for p in self.pieces:
             p.refresh_geometry()
+        self.hl_refresh_from_cursor()
 
     def apply_theme(self):
         """إعادة رسم الخلفية والترويسة بعد تغيير الوضع."""
@@ -603,6 +917,53 @@ class SeriesGridWidget(QWidget):
                 )
                 band.setZValue(-11)
                 self._bg_items.append(band)
+        self._hl_update_overlays()
+
+    # ---- واجهة _LineHoverMixin ----
+    def _hl_dims(self):
+        return self.rows, self.cols
+
+    def _hl_pieces_by_id(self):
+        return {id(p): p for p in self.pieces}
+
+    def _hl_series_at(self, row: int, col: int):
+        pid = self.occupied.get((row, col))
+        piece = self._hl_pieces_by_id().get(pid) if pid else None
+        return piece.series if piece else None
+
+    def _hl_title(self, kind: str, idx: int) -> str:
+        if kind == "row":
+            d = self.start_date + timedelta(days=idx)
+            return f"{ARABIC_WEEKDAYS[d.weekday()]} {d.isoformat()}"
+        start = self.day_start_minutes + idx * self.slot_minutes
+        return f"الفترة {_fmt_hm(start)} – {_fmt_hm(start + self.slot_minutes)}"
+
+    def _hl_entries(self, kind: str, idx: int) -> List[str]:
+        by_id = self._hl_pieces_by_id()
+        out: List[str] = []
+        if kind == "row":
+            last = None
+            for c in range(self.cols):
+                pid = self.occupied.get((idx, c))
+                if pid is None or pid == last:
+                    last = pid
+                    continue
+                last = pid
+                p = by_id.get(pid)
+                if p:
+                    out.append(f"{_fmt_hm(self.day_start_minutes + c * self.slot_minutes)} — {p.series.display_name}")
+        else:
+            seen = set()
+            for r in range(self.rows):
+                pid = self.occupied.get((r, idx))
+                if pid is None or pid in seen:
+                    continue
+                seen.add(pid)
+                p = by_id.get(pid)
+                if p:
+                    d = self.start_date + timedelta(days=r)
+                    out.append(f"{d.strftime('%d-%m')} — {p.series.display_name}")
+        return out
 
     # ---------------- حساب العرض (مع البادئة) ----------------
     def _intro_seconds(self, series: SeriesInfo, index=_UNSET) -> float:
@@ -1227,7 +1588,7 @@ class SeriesGridWidget(QWidget):
 
 # ---------------------------------------------------------------------------
 class _PreviewGridView(QGraphicsView):
-    """عرض للقراءة فقط (بلا سحب) للوحة 24 ساعة، مع تكبير/تصغير بدولاب الفأرة."""
+    """عرض للقراءة فقط (بلا سحب) للوحة 24 ساعة: عجلة = تمرير، Ctrl+عجلة = تكبير/تصغير."""
 
     def __init__(self, owner: "Preview24hGridWidget"):
         super().__init__()
@@ -1242,27 +1603,69 @@ class _PreviewGridView(QGraphicsView):
         self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+
+    def mouseMoveEvent(self, event):
+        self.owner.hl_mouse_moved(self.mapToScene(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.owner.hl_click_at(self.mapToScene(event.position().toPoint()))
+        super().mousePressEvent(event)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Leave:
+            self.owner.hl_mouse_left()
+        return super().viewportEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.owner.clear_line_selection()
+            return
+        super().keyPressEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.owner._recompute_layout()
 
     def wheelEvent(self, event):
-        delta = event.angleDelta().y()
-        if delta == 0:
+        if event.modifiers() & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta:
+                self.owner.zoom(1.15 if delta > 0 else 1 / 1.15)
+            event.accept()
             return
-        factor = 1.15 if delta > 0 else 1 / 1.15
-        self.owner.zoom(factor)
-        event.accept()
+        super().wheelEvent(event)
 
 
-class Preview24hGridWidget(QWidget):
+class _NameItem(QGraphicsItem):
+    """اسم السلسلة (نص أفقي ملتف) فوق قطعة في لوحة 24 ساعة."""
+
+    def __init__(self, name: str, row_widths: List[int], cw: float, ch: float):
+        super().__init__()
+        self.name, self.row_widths, self.cw, self.ch = name, row_widths, cw, ch
+        self.max_w = max(row_widths)
+        self.setAcceptedMouseButtons(Qt.NoButton)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(0, 0, self.cw * self.max_w, self.ch * len(self.row_widths))
+
+    def paint(self, painter, option, widget=None):
+        draw_series_name(painter, self.name, self.row_widths, self.max_w, self.cw, self.ch)
+
+
+class Preview24hGridWidget(_LineHoverMixin, QWidget):
     """
     عرض للقراءة فقط (بلا سحب) يُظهر جدول 24 ساعة كاملاً، بتكرار نمط "ترتيب 8 ساعات"
     ليغطي اليوم الكامل، إضافة إلى ثلاثة بدائل تحلّ محل ما هو مجدول أصلاً في مواعيدها:
     بديل الفجر (يومي)، بديل المساء (يومي)، وبدائل الجمعة (عدة ملفات تُعامَل كمادة واحدة
     مجموع مددها هو ما يحدد عدد الفترات المحجوزة).
     """
+
+    hover_series_changed = Signal(str)
+    line_info_changed = Signal(str, list)
 
     def __init__(self, source_grid: "SeriesGridWidget", parent=None):
         super().__init__(parent)
@@ -1292,6 +1695,7 @@ class Preview24hGridWidget(QWidget):
         layout.addWidget(self.main_view, stretch=1)
 
         self.source.order_changed.connect(self._request_refresh)
+        self._hl_init()
         self._recompute_layout()
 
     def showEvent(self, event):
@@ -1343,6 +1747,57 @@ class Preview24hGridWidget(QWidget):
             return
         self.cell_height = new_h
         self.refresh()
+        self.hl_refresh_from_cursor()
+
+    # ---- واجهة _LineHoverMixin ----
+    def _hl_dims(self):
+        return self.source.rows, self.cols
+
+    def _hl_cell(self, row: int, col: int):
+        base = max(self.source.cols, 1)
+        pid = self.source.occupied.get((row, col % base))
+        if not pid:
+            return None
+        for p in self.source.pieces:
+            if id(p) == pid:
+                return p
+        return None
+
+    def _hl_series_at(self, row: int, col: int):
+        p = self._hl_cell(row, col)
+        return p.series if p else None
+
+    def _hl_title(self, kind: str, idx: int) -> str:
+        if kind == "row":
+            d = self.source.start_date + timedelta(days=idx)
+            return f"{ARABIC_WEEKDAYS[d.weekday()]} {d.isoformat()}"
+        start = self.source.day_start_minutes + idx * self.source.slot_minutes
+        return f"الفترة {_fmt_hm(start)} – {_fmt_hm(start + self.source.slot_minutes)}"
+
+    def _hl_entries(self, kind: str, idx: int) -> List[str]:
+        base = max(self.source.cols, 1)
+        sm = max(self.source.slot_minutes, 1)
+        out: List[str] = []
+        if kind == "row":
+            last = None
+            for c in range(self.cols):
+                p = self._hl_cell(idx, c)
+                key = (id(p), c // base) if p else None
+                if key is None or key == last:
+                    last = key
+                    continue
+                last = key
+                out.append(f"{_fmt_hm(self.source.day_start_minutes + c * sm)} — {p.series.display_name}")
+        else:
+            seen = set()
+            for r in range(self.source.rows):
+                p = self._hl_cell(r, idx)
+                if not p or id(p) in seen:
+                    continue
+                seen.add(id(p))
+                d = self.source.start_date + timedelta(days=r)
+                out.append(f"{d.strftime('%d-%m')} — {p.series.display_name}")
+        return out
 
     # ---------------- إعداد البدائل ----------------
     def set_morning(self, minutes: int, path, duration: float, refresh_now: bool = True):
@@ -1391,6 +1846,7 @@ class Preview24hGridWidget(QWidget):
 
     def refresh(self):
         scene = self.main_view.scene()
+        self._ov_items = {}
         scene.clear()
         self._dirty = False
 
@@ -1455,14 +1911,12 @@ class Preview24hGridWidget(QWidget):
                     QPen(QColor(0, 0, 0, 90)), QBrush(piece.color),
                 )
                 rect.setZValue(1)
-                if show_labels and w * self.cell_width >= 18:
-                    mat = piece.series.materials[idx]
-                    label = scene.addSimpleText(f"{piece.series.series_number} - {mat.number}")
-                    label.setBrush(QBrush(QColor("#ffffff")))
-                    f = label.font(); f.setPointSizeF(max(6.0, min(8.0, self.cell_height * 0.28)))
-                    label.setFont(f)
-                    label.setPos(x + 2, row * self.cell_height + 2)
-                    label.setZValue(2)
+                if idx == 0:
+                    widths = [max(1, min(rw, cols - col)) for rw in piece.row_widths]
+                    name_item = _NameItem(piece.series.display_name, widths, self.cell_width, self.cell_height)
+                    name_item.setPos((cols - col - max(widths)) * self.cell_width, row * self.cell_height)
+                    name_item.setZValue(2)
+                    scene.addItem(name_item)
 
             if self.morning_file and self.morning_duration:
                 self._draw_override(scene, row, morning_col, morning_span, "#F59F00", "صباح")
@@ -1487,3 +1941,5 @@ class Preview24hGridWidget(QWidget):
                     QPen(Qt.NoPen), QBrush(STRIPE_COLOR),
                 )
                 band.setZValue(-11)
+        self._hl_update_overlays()
+        self.hl_refresh_info()

@@ -44,8 +44,9 @@ from grid_widget import SeriesGridWidget, Preview24hGridWidget, series_row_width
 import theme
 from ui_kit import (
     PathEdit, FileEdit, Section, ColorPicker, DragTable, FileList, GlowFilter, enable_row_numbers, btn, button_column, fit, tall,
-    page_layout, make_page, screen_fraction_height,
+    page_layout, make_page, screen_fraction_height, ElidedLabel, LineInfoPanel, SIDE_W,
 )
+from table_export import export_table_dialog
 from about import build_about_html
 from exclusions import set_excluded_filenames, get_excluded_filenames
 
@@ -759,6 +760,8 @@ class MainWindow(QMainWindow):
                 btn("تصدير", self.export_series_results,
                     tooltip="حفظ نتائج الفحص في ملف JSON لاستعادتها لاحقاً دون إعادة الفحص"),
                 btn("استيراد", self.import_series_results, tooltip="استعادة نتائج فحص محفوظة دون فحص القرص"),
+                btn("تصدير جدول", lambda: export_table_dialog(self, self.series_table, "السلاسل", "series_table"),
+                    tooltip="حفظ الجدول كما يظهر (الصفوف المعروضة فقط) بصيغة xlsx أو CSV بدعم العربية"),
             ],
         )
         lay.addWidget(self._section("series", "السلاسل", series_body, True))
@@ -784,6 +787,8 @@ class MainWindow(QMainWindow):
                 self.scan_intro_btn,
                 btn("تصدير", self.export_intro_results, tooltip="حفظ نتائج فحص البادئات في ملف JSON"),
                 btn("استيراد", self.import_intro_results, tooltip="استعادة نتائج فحص البادئات"),
+                btn("تصدير جدول", lambda: export_table_dialog(self, self.intro_table, "البادئات", "intro_table"),
+                    tooltip="حفظ الجدول كما يظهر بصيغة xlsx أو CSV بدعم العربية"),
             ],
         )
         lay.addWidget(self._section("intro", "البادئات", intro_body, True))
@@ -827,6 +832,8 @@ class MainWindow(QMainWindow):
                     tooltip="توليد نسب وجود ومدة متساوية لكل الأنواع في الجدول"),
                 btn("تصدير", self.export_fasil_results, tooltip="حفظ نتائج فحص الفواصل في ملف JSON"),
                 btn("استيراد", self.import_fasil_results, tooltip="استعادة نتائج فحص الفواصل"),
+                btn("تصدير جدول", lambda: export_table_dialog(self, self.fasil_table, "الفواصل", "fasil_table"),
+                    tooltip="حفظ الجدول كما يظهر بصيغة xlsx أو CSV بدعم العربية"),
             ],
         )
         lay.addWidget(self._section("fasil", "الفواصل", fasil_body, True))
@@ -1555,11 +1562,18 @@ class MainWindow(QMainWindow):
             "أي فراغ بين السلاسل في اللوحة يُملأ عند البناء بفواصل بدل تجاوزه، "
             "فتحصل على قائمة تشغيل متواصلة")
 
-        controls = self._row(
-            QLabel("من"), self.range_start_edit, QLabel("إلى"), self.range_end_edit,
-            QLabel("بداية اليوم"), self.day_start_time_edit, self.fill_gaps_checkbox,
-            spacing=10,
-        )
+        self.grid_hover_label = ElidedLabel("")
+        controls = self.grid_hover_label
+        self.grid_info_panel = LineInfoPanel(width=SIDE_W)
+
+        def labeled(text, widget):
+            box = QWidget()
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(2)
+            bl.addWidget(QLabel(text))
+            bl.addWidget(widget)
+            return box
 
         self.grid = SeriesGridWidget(cols_per_day=16, slot_minutes=30, day_start_minutes=8 * 60)
         self.grid.setMinimumHeight(max(450, screen_fraction_height(0.5)))
@@ -1571,20 +1585,40 @@ class MainWindow(QMainWindow):
         self.grid_summary_label = QLabel("لم تتم إضافة أي سلسلة بعد.")
         self.grid_summary_label.setObjectName("hint")
 
-        body = self._split_body(
-            self._col(controls, self.grid, self.grid_summary_label),
-            [
-                btn("مسح الكل", self.clear_grid, name="dangerButton"),
-                btn("إزالة المحدد", self.remove_selected_piece, tooltip="إزالة الشكل المحدد (Delete)"),
-                btn("ترتيب عشوائي", self.randomize_grid_arrangement,
-                    tooltip="إعادة توزيع السلاسل غير المثبّتة عشوائياً (السلاسل المثبّتة 📌 تبقى بمكانها، "
-                            "ولا تتكرر سلسلة في يوم واحد)"),
-                btn("اقتراح تعبئة", self.suggest_fill_grid,
-                    tooltip="ملء ما تبقى من فراغات اللوحة من كل السلاسل الموجودة في جدول السلاسل "
-                            "(مع خيار التكرار أو مرة واحدة)"),
-                btn("تراجع", self.undo_grid, tooltip="التراجع عن آخر تعديل (Ctrl+Z)"),
-            ],
-        )
+        self.grid.hover_series_changed.connect(self.grid_hover_label.set_full_text)
+        self.grid_info_panel.connect_to(self.grid)
+
+        side = QWidget()
+        side.setFixedWidth(SIDE_W)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(8)
+        for b in [
+            btn("مسح الكل", self.clear_grid, name="dangerButton"),
+            btn("إزالة المحدد", self.remove_selected_piece, tooltip="إزالة الشكل المحدد (Delete)"),
+            btn("ترتيب عشوائي", self.randomize_grid_arrangement,
+                tooltip="إعادة توزيع السلاسل غير المثبّتة عشوائياً (السلاسل المثبّتة 📌 تبقى بمكانها، "
+                        "ولا تتكرر سلسلة في يوم واحد)"),
+            btn("اقتراح تعبئة", self.suggest_fill_grid,
+                tooltip="ملء ما تبقى من فراغات اللوحة من كل السلاسل الموجودة في جدول السلاسل "
+                        "(مع خيار التكرار أو مرة واحدة)"),
+            btn("تراجع", self.undo_grid, tooltip="التراجع عن آخر تعديل (Ctrl+Z)"),
+        ]:
+            sl.addWidget(b)
+        sl.addSpacing(6)
+        sl.addWidget(labeled("من", self.range_start_edit))
+        sl.addWidget(labeled("إلى", self.range_end_edit))
+        sl.addWidget(labeled("بداية اليوم", self.day_start_time_edit))
+        sl.addWidget(self.fill_gaps_checkbox)
+        sl.addSpacing(6)
+        sl.addWidget(self.grid_info_panel, 1)
+
+        body = QWidget()
+        bl = QHBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(14)
+        bl.addWidget(side, 0)
+        bl.addWidget(self._col(controls, self.grid, self.grid_summary_label), 1)
         lay.addWidget(body, 1)
         return w
 
@@ -1776,7 +1810,18 @@ class MainWindow(QMainWindow):
 
         self.grid24 = Preview24hGridWidget(self.grid)
         self.grid24.setMinimumHeight(max(450, screen_fraction_height(0.5)))
-        lay.addWidget(self.grid24, 1)
+        self.grid24_hover_label = ElidedLabel("")
+        self.grid24.hover_series_changed.connect(self.grid24_hover_label.set_full_text)
+        self.grid24_info_panel = LineInfoPanel(width=SIDE_W)
+        self.grid24_info_panel.connect_to(self.grid24)
+
+        body = QWidget()
+        bl = QHBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(14)
+        bl.addWidget(self.grid24_info_panel, 0)
+        bl.addWidget(self._col(self.grid24_hover_label, self.grid24), 1)
+        lay.addWidget(body, 1)
         return w
 
     def browse_morning_file(self):

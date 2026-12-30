@@ -8,17 +8,18 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import Qt, QObject, QEvent, QSize, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPainter
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QFontMetrics
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QColorDialog, QComboBox, QFrame, QGraphicsDropShadowEffect,
     QGridLayout, QLineEdit, QListWidget, QMenu, QPushButton, QScrollArea, QSizePolicy,
-    QDateEdit, QListWidgetItem, QTableWidget, QTableWidgetItem, QTimeEdit, QToolButton, QVBoxLayout, QWidget, QWidgetAction,
+    QDateEdit, QLabel, QListWidgetItem, QTableWidget, QTableWidgetItem, QTimeEdit, QToolButton, QVBoxLayout, QWidget, QWidgetAction,
 )
 
 import theme
 
 CTRL_W = 136      # عرض موحّد لكل الحقول القصيرة (قوائم، تواريخ، أوقات، أرقام)
 CTRL_H = 30
+SIDE_W = 150      # عرض العمود الجانبي في لوحتي الترتيب
 BTN_W = 124       # عرض موحّد لكل الأزرار
 BTN_H = 30
 FILE_W = 420     # عرض حقل ملف البديل (اسم الملف + مدته)
@@ -519,3 +520,63 @@ def enable_row_numbers(table: QTableWidget):
         sig.connect(lambda *_a: timer.start())
     table.renumber = renumber
     renumber()
+
+
+class ElidedLabel(QLabel):
+    """تسمية بلا إطار ولا خلفية، تختصر نصها بـ … بدل أن توسّع التخطيط."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self.setStyleSheet("background: transparent; border: none; font-weight: bold;")
+        self.setFixedHeight(CTRL_H)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setTextInteractionFlags(Qt.NoTextInteraction)
+        self.set_full_text(text)
+
+    def set_full_text(self, text: str):
+        self._full = text
+        self.setToolTip(text)
+        self._apply()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply()
+
+    def _apply(self):
+        fm = QFontMetrics(self.font())
+        super().setText(fm.elidedText(self._full, Qt.ElideRight, max(self.width() - 4, 10)))
+
+
+class LineInfoPanel(QWidget):
+    """مستطيل طولي: عنوان + أسماء السلاسل في السطر/العمود المحدد."""
+
+    def __init__(self, width: int = 150, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(width)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.title = QLabel("السلاسل في السطر/العمود")
+        self.title.setObjectName("hint")
+        self.title.setWordWrap(True)
+        self.list = QListWidget()
+        self.list.setWordWrap(True)
+        self.list.setTextElideMode(Qt.ElideNone)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setSelectionMode(QAbstractItemView.NoSelection)
+        self.list.setToolTip("انقر على تاريخ سطر أو رأس عمود في الجدول لتحديده (النقر ثانية أو Esc يلغي التحديد)")
+        self.list.setMinimumHeight(160)
+        self.list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay.addWidget(self.title)
+        lay.addWidget(self.list, 1)
+        self.set_info("", [])
+
+    def set_info(self, title: str, entries: list):
+        self.title.setText(title if title else "انقر على تاريخ أو رأس عمود لعرض سلاسله")
+        self.list.clear()
+        for e in entries:
+            self.list.addItem(e)
+
+    def connect_to(self, grid) -> None:
+        grid.line_info_changed.connect(self.set_info)

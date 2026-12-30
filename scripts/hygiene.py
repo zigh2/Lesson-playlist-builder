@@ -37,7 +37,7 @@ def check_version():
         return
     version = vfile.read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"\d+\.\d+(\.\d+)?(-\d{6})?", version):
-        errors.append(f"صيغة VERSION غير صحيحة: {version!r} (المتوقع مثل 0.11-301226)")
+        errors.append(f"صيغة VERSION غير صحيحة: {version!r} (المتوقع مثل 0.12-301226)")
         return
     sys.path.insert(0, str(ROOT))
     from app_version import read_version
