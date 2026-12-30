@@ -1,0 +1,113 @@
+name: Release
+
+# يُنشر إصدار جديد عند تغيّر ملف VERSION على main، أو يدوياً، أو بعد workflow Incoming.
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+    inputs:
+      replace_existing:
+        description: "استبدال الإصدار إن كان منشوراً من قبل (يحذف الـ Release والوسم ثم يعيد النشر)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read VERSION and check existing release
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPLACE: ${{ inputs.replace_existing }}
+        run: |
+          version="$(tr -d '\r\n ' < VERSION)"
+          tag="v$version"
+          publish=true
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$REPLACE" = "true" ]; then
+              echo "::notice::Release $tag exists and will be replaced."
+            else
+              publish=false
+              echo "::notice::Release $tag already exists: nothing to publish. Bump VERSION, or run manually with replace_existing."
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build
+    needs: [prepare, test]
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/build-exe.yml
+    with:
+      ref: ${{ github.sha }}
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: LessonPlaylistBuilder-exe
+          path: dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          EXE_NAME: ${{ needs.build.outputs.exe_name }}
+          REPLACE: ${{ inputs.replace_existing }}
+        run: |
+          set -euo pipefail
+          if [ "$REPLACE" = "true" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --cleanup-tag --yes
+          fi
+          sha="$(cut -d' ' -f1 "dist/$EXE_NAME.exe.sha256")"
+          size_mb="$(python3 -c "import os,sys; print(round(os.path.getsize(sys.argv[1])/1048576,1))" "dist/$EXE_NAME.exe")"
+          {
+            python3 scripts/release_notes.py "$VERSION"
+            echo ""
+            echo "---"
+            echo ""
+            echo "**التنزيل:** \`$EXE_NAME.exe\` (${size_mb} MB) — ملف واحد جاهز للتشغيل على ويندوز 10/11 (64 بت) بلا تثبيت."
+            echo ""
+            echo "SHA-256: \`$sha\`"
+          } > release-notes.md
+          gh release create "$TAG" \
+            "dist/$EXE_NAME.exe" "dist/$EXE_NAME.exe.sha256" \
+            --title "$TAG" \
+            --notes-file release-notes.md \
+            --target "$GITHUB_SHA"

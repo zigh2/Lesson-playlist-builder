@@ -8,6 +8,7 @@
 import sys
 import os
 import json
+import math
 import shutil
 import subprocess
 from datetime import date, datetime, timedelta
@@ -16,9 +17,9 @@ from typing import List, Optional, Tuple
 
 from PySide6.QtCore import (
     Qt, QThread, Signal, QDate, QTime, QItemSelectionModel, QSettings, QUrl, QTimer,
-    QStandardPaths,
+    QStandardPaths, QPoint,
 )
-from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QBrush, QColor
+from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QBrush, QColor, QPainter
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QListWidgetItem, QLabel, QLineEdit,
@@ -38,6 +39,7 @@ from library_scanner import (
 from models import FasilConfig
 from playlist_builder import DailyScheduleBuilder, DEFAULT_CLOSE_TOLERANCE
 from audio_utils import get_duration_cached
+from app_version import read_version
 from grid_widget import SeriesGridWidget, Preview24hGridWidget, series_row_widths, set_canvas_theme
 import theme
 from ui_kit import (
@@ -122,6 +124,72 @@ class NumericTableWidgetItem(QTableWidgetItem):
         if isinstance(ov, (int, float)) and isinstance(self.sort_value, (int, float)):
             return self.sort_value < ov
         return super().__lt__(other)
+
+
+RESERVATION_BUCKET_LABELS = ["0:30", "1:00", "1:30", "2:00", "2:30", "أخرى"]
+
+
+def _reservation_bucket_counts(series: SeriesInfo, row_widths, slot_seconds: float) -> List[int]:
+    """
+    عدد مواد السلسلة بحسب مدة حجزها في اللوحة (مدة المادة + بادئتها مقرّبة للأعلى إلى مضاعف نصف ساعة):
+    0:30 / 1:00 / 1:30 / 2:00 / 2:30 / أخرى (أكثر من 2:30). المواد بلا مدة معروفة لا تُحتسب.
+    """
+    counts = [0] * len(RESERVATION_BUCKET_LABELS)
+    for m, w in zip(series.materials, row_widths):
+        if not m.duration_seconds:
+            continue
+        halves = math.ceil(w * slot_seconds / 1800.0 - 1e-9)
+        counts[min(max(halves, 1), len(counts)) - 1] += 1
+    return counts
+
+
+def _fmt_clock(total_seconds: float) -> str:
+    t = int(round(total_seconds)) % 86400
+    return f"{t // 3600:02d}:{(t % 3600) // 60:02d}:{t % 60:02d}"
+
+
+OVERRIDE_GROUP_COLORS = {"بديل الفجر": "#F59F00", "بديل المساء": "#7048E8", "بدائل الجمعة": "#12B886"}
+
+
+class PreviewStripWidget(QWidget):
+    """
+    شريطان عموديان سميكان بمحاذاة صفوف جدول المعاينة:
+    الأول = فترات الـ30 دقيقة (لون لكل فترة، يتكرر كل دورة لوحة الثماني ساعات)،
+    والثاني = السلاسل (كل سلسلة مع تابعاتها: بادئتها والفواصل التي تُكمل فقرتها بلون سلسلتها في اللوحة).
+    """
+    BAR_W = 12
+    GAP = 4
+
+    def __init__(self, table: QTableWidget):
+        super().__init__()
+        self.table = table
+        self.rows: List[tuple] = []     # [(QColor|None فترة، QColor|None سلسلة)]
+        self.setFixedWidth(2 * self.BAR_W + self.GAP + 4)
+        self.setToolTip("الشريط الأول: فترات نصف الساعة (لون لكل فترة).\nالشريط الثاني: السلاسل (لون لكل سلسلة وتوابعها).")
+        table.verticalScrollBar().valueChanged.connect(self.update)
+        table.verticalHeader().sectionResized.connect(self.update)
+
+    def set_rows(self, rows: List[tuple]):
+        self.rows = rows
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        top = self.mapFromGlobal(self.table.viewport().mapToGlobal(QPoint(0, 0))).y()
+        vh = self.table.viewport().height()
+        painter.setClipRect(0, top, self.width(), vh)
+        x1 = 2
+        x2 = 2 + self.BAR_W + self.GAP
+        for r, (period_color, series_color) in enumerate(self.rows):
+            y = self.table.rowViewportPosition(r)
+            h = self.table.rowHeight(r)
+            if y + h < 0 or y > vh:
+                continue
+            if period_color is not None:
+                painter.fillRect(x1, top + y, self.BAR_W, h, period_color)
+            if series_color is not None:
+                painter.fillRect(x2, top + y, self.BAR_W, h, series_color)
+        painter.end()
 
 
 def _series_duration_stats(series: SeriesInfo):
@@ -272,7 +340,7 @@ class DailyCopyWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
-APP_VERSION = "0.9-271026"
+APP_VERSION = read_version()
 
 
 class MainWindow(QMainWindow):
@@ -651,16 +719,25 @@ class MainWindow(QMainWindow):
         self.series_filter_edit.setPlaceholderText("بحث بالاسم أو الرقم أو النوع")
         self.series_filter_edit.textChanged.connect(self.filter_series_table)
 
-        self.series_table = QTableWidget(0, 12)
+        self.series_table = QTableWidget(0, 18)
         self.series_table.setHorizontalHeaderLabels([
             "تحديد", "رقم السلسلة", "العنوان", "عدد المواد", "نوع السلسلة",
-            "أطول مدة", "متوسط الطول", "مدة الحجز", "مواد بلا مدة", "البادئة",
-            "في لوحة الترتيب", "المجلد",
+            "أطول مدة", "متوسط الطول", "مدة الحجز",
+            *RESERVATION_BUCKET_LABELS,
+            "مواد بلا مدة", "البادئة", "في لوحة الترتيب", "المجلد",
         ])
+        for i, label in enumerate(RESERVATION_BUCKET_LABELS):
+            hdr = self.series_table.horizontalHeaderItem(8 + i)
+            if hdr is not None:
+                hdr.setToolTip(
+                    f"عدد مواد السلسلة التي تحجز في اللوحة {label} (مدة المادة + بادئتها، مقرّبة لنصف ساعة)"
+                    if i < len(RESERVATION_BUCKET_LABELS) - 1
+                    else "عدد مواد السلسلة التي تحجز أكثر من 2:30"
+                )
         enable_row_numbers(self.series_table)
         sh = self.series_table.horizontalHeader()
         sh.setMinimumSectionSize(36)
-        for col in range(12):
+        for col in range(18):
             sh.setSectionResizeMode(col, QHeaderView.Stretch if col == 2 else QHeaderView.ResizeToContents)
         self.series_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.series_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1031,13 +1108,21 @@ class MainWindow(QMainWindow):
             reservation_item.setFlags(reservation_item.flags() & ~Qt.ItemIsEditable)
             table.setItem(row, 7, reservation_item)
 
+            for b, cnt in enumerate(_reservation_bucket_counts(s, row_widths, slot_seconds)):
+                bucket_item = NumericTableWidgetItem(cnt, str(cnt))
+                bucket_item.setFlags(bucket_item.flags() & ~Qt.ItemIsEditable)
+                bucket_item.setTextAlignment(Qt.AlignCenter)
+                if cnt == 0:
+                    bucket_item.setForeground(QBrush(QColor("#8a8b91")))
+                table.setItem(row, 8 + b, bucket_item)
+
             miss = s.missing_duration_count
             miss_item = NumericTableWidgetItem(miss, str(miss) if miss else "0")
             miss_item.setFlags(miss_item.flags() & ~Qt.ItemIsEditable)
             if miss:
                 miss_item.setForeground(QBrush(QColor("#e8590c")))
                 miss_item.setToolTip("مواد تعذّرت قراءة مدتها؛ ستُتخطّى عند البناء.")
-            table.setItem(row, 8, miss_item)
+            table.setItem(row, 14, miss_item)
 
             if intro_entry:
                 intro_text, intro_val = f"✔ {fmt_duration(intro_sec)}", intro_sec
@@ -1049,16 +1134,16 @@ class MainWindow(QMainWindow):
             intro_item.setFlags(intro_item.flags() & ~Qt.ItemIsEditable)
             if intro_warn:
                 intro_item.setToolTip(intro_warn)
-            table.setItem(row, 9, intro_item)
+            table.setItem(row, 15, intro_item)
 
             usage = self._count_series_in_grid(s)
             usage_item = NumericTableWidgetItem(usage, str(usage))
             usage_item.setFlags(usage_item.flags() & ~Qt.ItemIsEditable)
-            table.setItem(row, 10, usage_item)
+            table.setItem(row, 16, usage_item)
 
             open_item = QTableWidgetItem("📂 فتح المجلد")
             open_item.setFlags(open_item.flags() & ~Qt.ItemIsEditable)
-            table.setItem(row, 11, open_item)
+            table.setItem(row, 17, open_item)
 
         table.blockSignals(False)
         table.setSortingEnabled(True)
@@ -1079,7 +1164,7 @@ class MainWindow(QMainWindow):
         for r in range(self.series_table.rowCount()):
             cb_item = self.series_table.item(r, 0)
             series: Optional[SeriesInfo] = cb_item.data(Qt.UserRole) if cb_item else None
-            usage_item = self.series_table.item(r, 10)
+            usage_item = self.series_table.item(r, 16)
             if series is not None and usage_item is not None:
                 usage = counts.get(str(series.folder), 0)
                 usage_item.sort_value = usage
@@ -1118,28 +1203,18 @@ class MainWindow(QMainWindow):
         if not checked_series:
             QMessageBox.information(self, "لا يوجد تحديد", "حدّد سلسلة واحدة على الأقل من الجدول أولاً (عبر مربع التحديد أو تحديد السطر).")
             return
-        failed = []
-        placed = 0
-        cols = max(1, self.grid.cols)
-        self.grid.push_undo()   # لقطة واحدة لكل الدفعة (يتراجع عنها Ctrl+Z دفعة واحدة)
-        self.grid.blockSignals(True)
+        # أولوية التعبئة: الأكثر مواداً أولاً، أول مكان متسع من العمود الأول، ولا تكرار لسلسلة في يوم واحد
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            for i, series in enumerate(checked_series):
-                piece = self.grid.add_series(series, prefer_col=i % cols, record_undo=False)
-                if piece is None:
-                    failed.append(series.display_name)
-                else:
-                    placed += 1
+            _placed, failed = self.grid.add_series_list(checked_series)
         finally:
-            self.grid.blockSignals(False)
-        if placed == 0:
-            self.grid._undo_stack.pop()
-        else:
-            self.grid.order_changed.emit()
+            QApplication.restoreOverrideCursor()
         if failed:
             QMessageBox.warning(
                 self, "لا يوجد مكان كافٍ",
-                "تعذّر إيجاد مكان فارغ في اللوحة للسلاسل التالية:\n" + "\n".join(failed),
+                "تعذّر إيجاد مكان للسلاسل التالية:\n" + "\n".join(failed)
+                + "\n\n(إما أن اللوحة ممتلئة، أو أن السلسلة موجودة في اللوحة أصلاً بأيام ستتقاطع مع أيامها؛ "
+                  "لا تُضاف سلسلتان متطابقتان في اليوم نفسه من الجدول. يمكنك تحريك القطع يدوياً للسماح بذلك مع تحذير.)",
             )
         self.update_grid_summary()
         self.refresh_series_usage_counts()
@@ -1491,6 +1566,7 @@ class MainWindow(QMainWindow):
         self.grid.set_date_range(first_of_month.toPython(), last_of_month.toPython())
         self.grid.order_changed.connect(self.update_grid_summary)
         self.grid.order_changed.connect(self.refresh_series_usage_counts)
+        self.grid.duplicate_warning.connect(self.on_grid_duplicate_warning)
 
         self.grid_summary_label = QLabel("لم تتم إضافة أي سلسلة بعد.")
         self.grid_summary_label.setObjectName("hint")
@@ -1501,7 +1577,11 @@ class MainWindow(QMainWindow):
                 btn("مسح الكل", self.clear_grid, name="dangerButton"),
                 btn("إزالة المحدد", self.remove_selected_piece, tooltip="إزالة الشكل المحدد (Delete)"),
                 btn("ترتيب عشوائي", self.randomize_grid_arrangement,
-                    tooltip="إعادة توزيع كل السلاسل عشوائياً بلا فراغات"),
+                    tooltip="إعادة توزيع السلاسل غير المثبّتة عشوائياً (السلاسل المثبّتة 📌 تبقى بمكانها، "
+                            "ولا تتكرر سلسلة في يوم واحد)"),
+                btn("اقتراح تعبئة", self.suggest_fill_grid,
+                    tooltip="ملء ما تبقى من فراغات اللوحة من كل السلاسل الموجودة في جدول السلاسل "
+                            "(مع خيار التكرار أو مرة واحدة)"),
                 btn("تراجع", self.undo_grid, tooltip="التراجع عن آخر تعديل (Ctrl+Z)"),
             ],
         )
@@ -1512,14 +1592,67 @@ class MainWindow(QMainWindow):
         if not self.grid.pieces:
             QMessageBox.information(self, "اللوحة فارغة", "لا توجد سلاسل في اللوحة لإعادة ترتيبها.")
             return
+        if all(p.pinned for p in self.grid.pieces):
+            QMessageBox.information(self, "كل السلاسل مثبّتة",
+                                    "كل السلاسل في اللوحة مثبّتة 📌 فلا شيء يُرتَّب عشوائياً. ألغِ تثبيت بعضها أولاً (نقر مزدوج عليها).")
+            return
         failed = self.grid.randomize_arrangement()
         if failed:
             QMessageBox.warning(
                 self, "تعذّر الترتيب العشوائي",
-                "لم يتوفر مكان كافٍ للسلاسل التالية، لذلك أُبقي الترتيب الحالي كما هو دون أي تغيير:\n"
+                "لم يتوفر مكان كافٍ للسلاسل التالية (مع منع تكرار السلسلة في اليوم نفسه ومراعاة السلاسل المثبّتة)، "
+                "لذلك أُبقي الترتيب الحالي كما هو دون أي تغيير:\n"
                 + "\n".join(failed),
             )
         self.update_grid_summary()
+
+    def suggest_fill_grid(self):
+        if not self.series_pool:
+            QMessageBox.information(self, "لا توجد سلاسل", "افحص مجلد السلاسل أولاً (المكتبة ← السلاسل).")
+            return
+        free = self.grid.free_cell_count()
+        if free <= 0:
+            QMessageBox.information(self, "اللوحة ممتلئة", "لا توجد فراغات في اللوحة لتعبئتها.")
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("اقتراح تعبئة")
+        box.setText(
+            f"سيُملأ ما تبقى من اللوحة ({free} فترة فارغة) من كل السلاسل الموجودة في جدول السلاسل "
+            f"({len(self.series_pool)} سلسلة)، بأولوية السلاسل الأكثر مواداً ثم الأقل، وبلا تكرار سلسلة في اليوم نفسه."
+        )
+        box.setInformativeText(
+            "• تكرار حتى ملء الفراغات: تُضاف السلاسل جولة بعد جولة (في أيام مختلفة) حتى لا يتسع شيء.\n"
+            "• مرة واحدة: كل سلسلة مرة واحدة فقط، وتُتخطّى السلاسل الموجودة في اللوحة أصلاً.\n"
+            "يمكن التراجع بـ Ctrl+Z."
+        )
+        repeat_btn = box.addButton("تكرار حتى ملء الفراغات", QMessageBox.AcceptRole)
+        once_btn = box.addButton("مرة واحدة بلا تكرار", QMessageBox.AcceptRole)
+        box.addButton("إلغاء", QMessageBox.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked not in (repeat_btn, once_btn):
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            placed, distinct = self.grid.fill_remaining(self.series_pool, repeat=(clicked is repeat_btn))
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.update_grid_summary()
+        if placed == 0:
+            QMessageBox.information(self, "اقتراح تعبئة",
+                                    "لم يتسع أي من السلاسل المتاحة في الفراغات المتبقية (أو كلها موجودة أصلاً في اللوحة).")
+            return
+        total = self.grid.rows * self.grid.cols
+        QMessageBox.information(
+            self, "اقتراح تعبئة",
+            f"أُضيفت {placed} قطعة من {distinct} سلسلة مختلفة.\n"
+            f"الفراغ المتبقي في اللوحة: {self.grid.free_cell_count()} من {total} فترة.",
+        )
+
+    def on_grid_duplicate_warning(self, message: str):
+        # تأجيل العرض حتى ينتهي حدث الإفلات (تفادي نافذة حوارية داخل معالج الفأرة)
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, "سلسلة مكرّرة في نفس اليوم", message))
 
     def undo_grid(self):
         if not self.grid.undo_last():
@@ -1578,9 +1711,15 @@ class MainWindow(QMainWindow):
     def update_grid_summary(self):
         ordered = self.grid.get_ordered_series()
         total_materials = sum(s.material_count for s in ordered)
-        self.grid_summary_label.setText(
-            f"عدد السلاسل في اللوحة: {len(ordered)}  |  إجمالي المواد: {total_materials}"
-        )
+        text = f"عدد السلاسل في اللوحة: {len(ordered)}  |  إجمالي المواد: {total_materials}"
+        pinned = self.grid.pinned_count()
+        if pinned:
+            text += f"  |  📌 مثبّتة: {pinned}"
+        dups = self.grid.conflict_series_names()
+        if dups:
+            shown = "، ".join(dups[:3]) + (" ..." if len(dups) > 3 else "")
+            text = f"⚠ سلاسل مكرّرة في نفس اليوم: {shown}  |  " + text
+        self.grid_summary_label.setText(text)
 
     # =================================================================
     # التبويب 3: ترتيب 24 ساعة (عرض فقط + البدائل)
@@ -1857,7 +1996,8 @@ class MainWindow(QMainWindow):
             })
 
         grid_pieces = [
-            {"series_folder": str(p.series.folder), "start_row": p.start_row, "col": p.col}
+            {"series_folder": str(p.series.folder), "start_row": p.start_row, "col": p.col,
+             "pinned": bool(p.pinned)}
             for p in self.grid.pieces
         ]
 
@@ -2002,7 +2142,8 @@ class MainWindow(QMainWindow):
                     series = series_by_folder.get(pd.get("series_folder"))
                     if series is None:
                         continue
-                    piece = self.grid.place_series_at(series, pd.get("start_row", 0), pd.get("col", 0))
+                    piece = self.grid.place_series_at(series, pd.get("start_row", 0), pd.get("col", 0),
+                                                      pinned=bool(pd.get("pinned", False)))
                     if piece is None:
                         failed_pieces.append(series.display_name)
             finally:
@@ -2141,8 +2282,8 @@ class MainWindow(QMainWindow):
         self.preview_summary_label.setObjectName("status")
         self.preview_summary_label.setWordWrap(True)
 
-        self.preview_table = QTableWidget(0, 3)
-        self.preview_table.setHorizontalHeaderLabels(["الدور", "الوصف", "المدة"])
+        self.preview_table = QTableWidget(0, 5)
+        self.preview_table.setHorizontalHeaderLabels(["الدور", "الوصف", "المدة", "البداية", "النهاية"])
         self.preview_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         enable_row_numbers(self.preview_table)
         self.preview_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -2151,6 +2292,13 @@ class MainWindow(QMainWindow):
         self.preview_table.customContextMenuRequested.connect(self.show_preview_table_context_menu)
         self.preview_table.cellDoubleClicked.connect(self.on_preview_table_double_clicked)
         tall(self.preview_table, 0.35)
+        self.preview_strip = PreviewStripWidget(self.preview_table)
+        table_with_strip = QWidget()
+        tws = QHBoxLayout(table_with_strip)
+        tws.setContentsMargins(0, 0, 0, 0)
+        tws.setSpacing(4)
+        tws.addWidget(self.preview_strip)
+        tws.addWidget(self.preview_table, 1)
 
         self.copy_progress = QProgressBar()
         self.copy_progress.setTextVisible(False)
@@ -2167,7 +2315,7 @@ class MainWindow(QMainWindow):
         self.cancel_copy_btn.setEnabled(False)
 
         body = self._split_body(
-            self._col(self._row(self.output_edit), controls, self.preview_summary_label, self.preview_table,
+            self._col(self._row(self.output_edit), controls, self.preview_summary_label, table_with_strip,
                       self.copy_progress, self.build_log),
             [
                 btn("استعراض", self.browse_output_folder, tooltip="اختيار مجلد الإخراج"),
@@ -2261,6 +2409,7 @@ class MainWindow(QMainWindow):
         self.confirm_btn.setEnabled(False)
         self.build_log.clear()
         self.preview_table.setRowCount(0)
+        self.preview_strip.set_rows([])
         self.preview_day_combo.clear()
         self.preview_summary_label.setText("جارٍ بناء المعاينة يوماً بيوم...")
         self._preview_built_version = self._state_version
@@ -2321,9 +2470,26 @@ class MainWindow(QMainWindow):
             return
         result = self.current_daily_results.get(day)
         self.preview_table.setRowCount(0)
+        self.preview_strip.set_rows([])
         if not result:
             return
-        for order, role, src, dur, display in result.entries:
+
+        builder = getattr(self, "current_daily_builder", None)
+        grid_snap = getattr(builder, "grid", None)
+        day_start_sec = (grid_snap.day_start_minutes if grid_snap else 0) * 60
+        slot_secs = max((grid_snap.slot_minutes if grid_snap else 30), 1) * 60
+        base_cols = max((grid_snap.cols if grid_snap else 16), 1)
+        series_colors = {str(p.series.folder): p.color for p in self.grid.pieces}
+
+        # مجموعات السلاسل: (فهرس أول عنصر، مفتاح) مرتبة؛ ما قبل أول مجموعة بلا سلسلة
+        groups = sorted(getattr(result, "groups", []), key=lambda g: g[0])
+        gi, current_key = 0, None
+        strip_rows = []
+        offset = 0.0
+        for idx, (order, role, src, dur, display) in enumerate(result.entries):
+            while gi < len(groups) and groups[gi][0] <= idx:
+                current_key = groups[gi][1]
+                gi += 1
             row = self.preview_table.rowCount()
             self.preview_table.insertRow(row)
             role_item = QTableWidgetItem(role)
@@ -2331,6 +2497,28 @@ class MainWindow(QMainWindow):
             self.preview_table.setItem(row, 0, role_item)
             self.preview_table.setItem(row, 1, QTableWidgetItem(display))
             self.preview_table.setItem(row, 2, QTableWidgetItem(fmt_duration(dur)))
+            start_item = QTableWidgetItem(_fmt_clock(day_start_sec + offset))
+            end_item = QTableWidgetItem(_fmt_clock(day_start_sec + offset + dur))
+            start_item.setTextAlignment(Qt.AlignCenter)
+            end_item.setTextAlignment(Qt.AlignCenter)
+            self.preview_table.setItem(row, 3, start_item)
+            self.preview_table.setItem(row, 4, end_item)
+
+            slot_idx = int(offset // slot_secs)
+            hue = int((slot_idx % base_cols) * 137.508) % 360
+            period_color = QColor.fromHsv(hue, 170, 235)
+            series_color = None
+            if current_key:
+                if current_key.startswith("series:"):
+                    series_color = series_colors.get(current_key[len("series:"):])
+                elif current_key.startswith("override:"):
+                    c = OVERRIDE_GROUP_COLORS.get(current_key[len("override:"):])
+                    series_color = QColor(c) if c else None
+            if series_color is None:
+                series_color = QColor(110, 113, 122, 90)
+            strip_rows.append((period_color, series_color))
+            offset += dur
+        self.preview_strip.set_rows(strip_rows)
 
     def _preview_row_source_path(self, row: int) -> Optional[Path]:
         item = self.preview_table.item(row, 0)
@@ -2690,7 +2878,64 @@ class MainWindow(QMainWindow):
 
 
 
+def run_selftest() -> int:
+    """
+    فحص ذاتي بلا واجهة مرئية (يُشغَّل في CI على النسخة التنفيذية قبل النشر): ينشئ النافذة الرئيسية بكل تبويباتها
+    ويبني صفحة «حول» ثم يخرج برمز 0. يعيد رمزاً غير صفري عند أي استثناء.
+    """
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ["LPB_NO_PROMPT"] = "1"
+    try:
+        app = QApplication(sys.argv[:1])
+        app.setOrganizationName("LessonPlaylistBuilder")
+        app.setApplicationName("MainWindow-selftest")
+        window = MainWindow()
+        window.show()
+        app.processEvents()
+        assert window.tabs.count() == 6, f"expected 6 tabs, got {window.tabs.count()}"
+        assert window.series_table.columnCount() == 18
+        assert read_version() == APP_VERSION and APP_VERSION != "0.0-unknown", "VERSION file not found"
+        # قراءة مدة ملف صوتي حقيقي (mutagen يحمّل وحدات الصيغ ديناميكياً: يفشل بصمت إن غابت من الحزمة)
+        import tempfile
+        import wave
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "selftest.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(1)
+                wf.setframerate(8000)
+                wf.writeframes(b"\x80" * 8000)
+            dur = get_duration_cached(wav_path)
+            assert dur is not None and 0.9 < dur < 1.1, f"audio duration read failed: {dur!r}"
+            # كتابة ملف xlsx (جدول التخريج)
+            import openpyxl
+            wb = openpyxl.Workbook()
+            wb.active["A1"] = "ok"
+            wb.save(Path(tmp) / "selftest.xlsx")
+        window.close()
+        return _selftest_report(f"SELFTEST OK version={APP_VERSION}", 0)
+    except Exception as exc:  # noqa: BLE001
+        return _selftest_report(f"SELFTEST FAILED: {exc!r}", 1)
+
+
+def _selftest_report(message: str, code: int) -> int:
+    """يطبع النتيجة، ويكتبها أيضاً في الملف المحدد بـ LPB_SELFTEST_OUT (النسخة الرسومية بلا طرفية على ويندوز)."""
+    print(message)
+    out = os.environ.get("LPB_SELFTEST_OUT")
+    if out:
+        try:
+            Path(out).write_text(message + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return code
+
+
 def main():
+    if "--version" in sys.argv[1:]:
+        print(APP_VERSION)
+        return
+    if "--selftest" in sys.argv[1:]:
+        sys.exit(run_selftest())
     app = QApplication(sys.argv)
     app.setOrganizationName("LessonPlaylistBuilder")
     app.setApplicationName("MainWindow")

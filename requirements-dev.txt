@@ -1,0 +1,6 @@
+# أدوات الاختبار والبناء (تُستعمل في CI وفي بناء ملف exe)
+-r requirements.txt
+pyinstaller==6.22.3
+pytest==9.1.1
+ruff==0.16.9
+PyYAML==6.0.3

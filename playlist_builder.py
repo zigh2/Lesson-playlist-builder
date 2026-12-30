@@ -56,6 +56,8 @@ class BuildResult:
         # تخطيط اليوم لجدول المواعيد: (العمود، عدد الفترات، السلسلة، رقم المادة) وبدائل (الاسم، العمود، الفترات)
         self.layout: List[Tuple[int, int, object, int]] = []
         self.layout_overrides: List[Tuple[str, int, int]] = []
+        # بدايات مجموعات (سلسلة/بديل وتوابعها): (فهرس أول عنصر في entries، مفتاح "series:<مجلد>" أو "override:<اسم>")
+        self.groups: List[Tuple[int, str]] = []
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +480,7 @@ class DailyScheduleBuilder:
         while col < cols:
             o = ov_start.get(col)
             if o is not None:
+                result.groups.append((len(result.entries), "override:" + o.label))
                 for role, path, dur, display in o.items:
                     order += 1
                     result.entries.append((order, role, path, dur, display))
@@ -530,6 +533,7 @@ class DailyScheduleBuilder:
                 continue
 
             result.layout.append((col, n_slots, piece.series, mat.number))
+            result.groups.append((len(result.entries), "series:" + str(piece.series.folder)))
             if intro_entry:
                 order += 1
                 result.entries.append((order, "بادئة", intro_entry[0], intro_dur, intro_entry[0].name))

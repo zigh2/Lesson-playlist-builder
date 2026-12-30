@@ -1,0 +1,85 @@
+name: Incoming
+
+# إسقاط zip في incoming/ يستخرجه على المشروع كله ثم يطلق workflow Release.
+on:
+  push:
+    branches: [main]
+    paths: ["incoming/*.zip"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: incoming
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    name: Apply zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Extract zip over the project
+        id: apply
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(incoming/*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "::notice::No zip in incoming/."
+            echo "applied=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          zip_file="$(printf '%s\n' "${zips[@]}" | sort | tail -n 1)"
+          echo "Using $zip_file"
+
+          tmp="$(mktemp -d)"
+          unzip -q -o "$zip_file" -d "$tmp"
+          rm -rf "$tmp/__MACOSX" "$tmp/.git"
+          if [ -d "$tmp/.github" ]; then
+            echo "::warning::.github inside the zip is ignored (GITHUB_TOKEN cannot change workflows)."
+            rm -rf "$tmp/.github"
+          fi
+
+          # إن كان كل المحتوى داخل مجلد واحد ندخل إليه (يمنع مجلداً داخل مجلد)
+          src="$tmp"
+          while [ "$(find "$src" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] \
+                && [ -d "$(find "$src" -mindepth 1 -maxdepth 1)" ]; do
+            src="$(find "$src" -mindepth 1 -maxdepth 1)"
+          done
+          if [ ! -f "$src/VERSION" ]; then
+            echo "::error::The zip has no VERSION file at its root."
+            exit 1
+          fi
+
+          # حذف المشروع القديم (عدا .git و.github و incoming)
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.github' ! -name 'incoming' -exec rm -rf {} +
+          cp -a "$src"/. .
+          rm -f incoming/*.zip
+          echo "applied=true" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$(basename "$zip_file")" >> "$GITHUB_OUTPUT"
+
+      - name: Commit, push and start Release
+        if: steps.apply.outputs.applied == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP_NAME: ${{ steps.apply.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::notice::No changes after applying the zip."
+          else
+            git commit -m "Apply incoming/$ZIP_NAME (v$(tr -d '\r\n ' < VERSION))"
+            git push origin HEAD:main
+          fi
+          # pushes made with GITHUB_TOKEN do not start other workflows, but workflow_dispatch is allowed
+          gh workflow run release.yml --ref main

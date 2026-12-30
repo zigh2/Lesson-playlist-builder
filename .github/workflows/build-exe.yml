@@ -1,0 +1,100 @@
+name: Build exe
+
+# workflow قابل لإعادة الاستخدام: يبني ملف exe واحداً على ويندوز، ويجرّبه بـ --selftest، ويرفعه كـ artifact.
+# يستدعيه CI (للتأكد أن البناء سليم) وRelease (للنشر).
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "commit أو فرع للبناء منه (الافتراضي: ما أطلق الـ workflow)"
+        type: string
+        required: false
+        default: ""
+    outputs:
+      version:
+        description: "الإصدار المقروء من VERSION"
+        value: ${{ jobs.build.outputs.version }}
+      exe_name:
+        description: "اسم الملف التنفيذي بلا لاحقة"
+        value: ${{ jobs.build.outputs.exe_name }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      exe_name: ${{ steps.meta.outputs.exe_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Read VERSION
+        id: meta
+        run: |
+          version="$(tr -d '\r\n ' < VERSION)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9]{6})?$ ]]; then
+            echo "::error::Invalid VERSION: '$version'"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "exe_name=LessonPlaylistBuilder-v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Build single-file exe (PyInstaller)
+        env:
+          LPB_EXE_NAME: ${{ steps.meta.outputs.exe_name }}
+        run: pyinstaller --noconfirm --clean lesson_playlist_builder.spec
+
+      - name: Smoke test the exe (--selftest)
+        shell: pwsh
+        env:
+          EXE_NAME: ${{ steps.meta.outputs.exe_name }}
+          LPB_SELFTEST_OUT: ${{ github.workspace }}\selftest-result.txt
+        run: |
+          $exe = Join-Path $PWD "dist\$env:EXE_NAME.exe"
+          if (-not (Test-Path $exe)) { throw "exe not found: $exe" }
+          $p = Start-Process -FilePath $exe -ArgumentList '--selftest' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "selftest timed out" }
+          $result = if (Test-Path $env:LPB_SELFTEST_OUT) { Get-Content $env:LPB_SELFTEST_OUT -Raw } else { "(no output file)" }
+          Write-Host "exit code: $($p.ExitCode)"
+          Write-Host $result
+          if ($p.ExitCode -ne 0) { throw "selftest failed" }
+
+      - name: Checksum and size
+        env:
+          EXE_NAME: ${{ steps.meta.outputs.exe_name }}
+        run: |
+          cd dist
+          sha256sum "$EXE_NAME.exe" > "$EXE_NAME.exe.sha256"
+          size_mb=$(python -c "import os,sys; print(round(os.path.getsize(sys.argv[1])/1048576,1))" "$EXE_NAME.exe")
+          {
+            echo "### $EXE_NAME.exe"
+            echo ""
+            echo "- Size: **${size_mb} MB**"
+            echo "- SHA-256: \`$(cut -d' ' -f1 "$EXE_NAME.exe.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: LessonPlaylistBuilder-exe
+          path: |
+            dist/*.exe
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14

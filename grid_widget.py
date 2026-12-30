@@ -18,14 +18,16 @@
 """
 import math
 import random
+import time
+from functools import lru_cache
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, QRectF, QPointF, Signal
-from PySide6.QtGui import QBrush, QColor, QPen, QFont, QPainter, QFontMetricsF, QKeySequence
+from PySide6.QtGui import QBrush, QColor, QPen, QFont, QPainter, QFontMetricsF, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsObject, QGraphicsItem,
-    QWidget, QVBoxLayout, QSizePolicy,
+    QWidget, QVBoxLayout, QSizePolicy, QMenu,
 )
 
 from library_scanner import SeriesInfo
@@ -102,6 +104,119 @@ def series_row_widths(series: SeriesInfo, slot_seconds: float, intro_seconds: fl
 
 
 # ---------------------------------------------------------------------------
+# خوارزمية الإيجاد السريع لأول مكان مناسب (First-Fit) بالأقنعة البتّية
+# ---------------------------------------------------------------------------
+# كل عمود في اللوحة يُمثَّل بعدد صحيح (bitmask) تدل بتّته رقم r على أن السطر r مشغول.
+# أي سلسلة بعروض موادها (widths) لها "قناع" لكل إزاحة أفقية k: المواد التي عرضها > k.
+# السطور الممنوع البدء منها = OR لإزاحات قناع العمود، تُحسب بحيلة "التمدّد" (smear)
+# في عدد خطوات لوغاريتمي بدل المرور على كل خلية؛ فيصبح البحث في ميكروثواني.
+
+def _smear_down(x: int, length: int) -> int:
+    """OR لكل (x >> t) حيث t في [0, length) بعدد خطوات لوغاريتمي."""
+    result = x
+    covered = 1
+    while covered < length:
+        step = min(covered, length - covered)
+        result |= result >> step
+        covered += step
+    return result
+
+
+class _Shape:
+    """بصمة سلسلة: n = عدد المواد (الأسطر)، max_w = أقصى عرض، runs[k] = مقاطع متصلة من المواد عرضها > k."""
+    __slots__ = ("n", "max_w", "runs", "ints")
+
+    def __init__(self, widths: Tuple[int, ...]):
+        self.n = len(widths)
+        self.max_w = max(widths) if widths else 1
+        self.runs: List[List[Tuple[int, int]]] = []
+        self.ints: List[int] = []
+        for k in range(self.max_w):
+            runs: List[Tuple[int, int]] = []
+            mask = 0
+            start = None
+            for i, w in enumerate(widths):
+                if w > k:
+                    mask |= 1 << i
+                    if start is None:
+                        start = i
+                elif start is not None:
+                    runs.append((start, i - start))
+                    start = None
+            if start is not None:
+                runs.append((start, self.n - start))
+            self.runs.append(runs)
+            self.ints.append(mask)
+
+
+@lru_cache(maxsize=2048)
+def _shape_of(widths: Tuple[int, ...]) -> _Shape:
+    return _Shape(widths)
+
+
+def _first_fit(shape: _Shape, masks: List[int], cols: int, rows: int,
+               bad_starts: int = 0, start_col: int = 0) -> Optional[Tuple[int, int]]:
+    """
+    أول مكان يتسع للبصمة: عموداً عموداً من اليمين (العمود 0)، وضمن كل عمود من السطر الأول
+    فنازلاً. يعيد (سطر، عمود) أو None. bad_starts = أسطر ممنوع البدء منها (مثلاً منعاً لتكرار
+    السلسلة في نفس اليوم).
+    """
+    n, max_w = shape.n, shape.max_w
+    if n > rows or max_w > cols:
+        return None
+    limit = (1 << (rows - n + 1)) - 1
+    for c in range(max(0, start_col), cols - max_w + 1):
+        bad = bad_starts
+        for k, runs in enumerate(shape.runs):
+            occ = masks[c + k]
+            if occ:
+                for s_, length in runs:
+                    bad |= _smear_down(occ, length) >> s_
+        free = ~bad & limit
+        if free:
+            return (free & -free).bit_length() - 1, c
+    return None
+
+
+def _apply_shape(shape: _Shape, masks: List[int], row: int, col: int) -> None:
+    for k, m in enumerate(shape.ints):
+        masks[col + k] |= m << row
+
+
+def _row_mask(n: int, row: int) -> int:
+    return ((1 << n) - 1) << row
+
+
+# ---------------------------------------------------------------------------
+# مظهر التثبيت: تهشير بخطوط مائلة بلون معاكس لقطعة السلسلة
+# ---------------------------------------------------------------------------
+_HATCH_CACHE: Dict[int, QBrush] = {}
+
+
+def _contrast_color(base: QColor) -> QColor:
+    lum = 0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue()
+    return QColor(15, 15, 18, 235) if lum > 150 else QColor(255, 255, 255, 235)
+
+
+def _hatch_brush(color: QColor) -> QBrush:
+    key = color.rgba()
+    brush = _HATCH_CACHE.get(key)
+    if brush is None:
+        pm = QPixmap(10, 10)
+        pm.fill(Qt.transparent)
+        pt = QPainter(pm)
+        pt.setRenderHint(QPainter.Antialiasing, True)
+        pt.setPen(QPen(color, 2.4))
+        pt.drawLine(-2, 12, 12, -2)
+        pt.drawLine(-3, 3, 3, -3)
+        pt.drawLine(7, 13, 13, 7)
+        pt.end()
+        brush = QBrush(pm)
+        _HATCH_CACHE[key] = brush
+    return brush
+
+
+# ---------------------------------------------------------------------------
 class SeriesPieceItem(QGraphicsObject):
     """
     قطعة تمثّل سلسلة كاملة: طولها (عدد الصفوف) بعدد المواد، وعرض كل صف على حدة
@@ -117,6 +232,8 @@ class SeriesPieceItem(QGraphicsObject):
         self.color = QColor(color)
         self.start_row = 0
         self.col = 0
+        self.pinned = False      # مثبّتة: تُستثنى من الترتيب العشوائي
+        self.conflict = False    # مكرّرة في نفس اليوم مع قطعة أخرى لنفس السلسلة (ترتيب يدوي)
         self._press_offset = QPointF(0, 0)
 
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
@@ -159,6 +276,26 @@ class SeriesPieceItem(QGraphicsObject):
             painter.setPen(QPen(QColor(0, 0, 0, 90), 1))
             painter.setBrush(QBrush(base))
             painter.drawRoundedRect(rect, 3, 3)
+            if self.pinned:
+                contrast = _contrast_color(base)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(_hatch_brush(contrast))
+                painter.drawRoundedRect(rect, 3, 3)
+                painter.setPen(QPen(contrast, 1.6, Qt.DashLine))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 3, 3)
+
+        if self.conflict:
+            painter.setPen(QPen(QColor("#ff2d2d"), 3))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(QRectF(1.5, 1.5, full_w - 3, ch * self.n_cells - 3), 4, 4)
+            if ch >= 14:
+                badge_font = QFont()
+                badge_font.setPointSizeF(max(9.0, min(13.0, ch * 0.42)))
+                badge_font.setBold(True)
+                painter.setFont(badge_font)
+                painter.setPen(QPen(QColor("#ff2d2d")))
+                painter.drawText(QRectF(3, 1, full_w - 6, ch), Qt.AlignVCenter | Qt.AlignRight, "⚠")
 
         if self.isSelected():
             painter.setPen(QPen(QColor("#ffffff"), 3))
@@ -203,8 +340,49 @@ class SeriesPieceItem(QGraphicsObject):
         super().mouseReleaseEvent(event)
         self.setCursor(Qt.OpenHandCursor)
         self.setZValue(5)
+        if event.button() != Qt.LeftButton:
+            return
         ctrl_held = bool(event.modifiers() & Qt.ControlModifier)
         self.grid.handle_piece_dropped(self, ctrl_held=ctrl_held)
+
+    def mouseDoubleClickEvent(self, event):
+        """نقر مزدوج = تثبيت/إلغاء تثبيت هذه السلسلة."""
+        if event.button() == Qt.LeftButton:
+            self.grid.set_pinned([self], not self.pinned)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        """القائمة اليمنى. لإضافة خيارات مستقبلاً: grid.piece_menu_actions.append((نص, دالة(قطع)))."""
+        if not self.isSelected():
+            self.grid.main_view.scene().clearSelection()
+            self.setSelected(True)
+        targets = [p for p in self.grid.pieces if p.isSelected()] or [self]
+        suffix = f"  ({len(targets)})" if len(targets) > 1 else ""
+        all_pinned = all(p.pinned for p in targets)
+        menu = QMenu()
+        act_pin = menu.addAction(("📌 إلغاء التثبيت" if all_pinned else "📌 تثبيت") + suffix)
+        menu.addSeparator()
+        act_remove = menu.addAction("🗑 إزالة من اللوحة" + suffix)
+        extra = []
+        if self.grid.piece_menu_actions:
+            menu.addSeparator()
+            for text, fn in self.grid.piece_menu_actions:
+                extra.append((menu.addAction(text), fn))
+        chosen = menu.exec(event.screenPos())
+        if chosen is None:
+            return
+        if chosen == act_pin:
+            self.grid.set_pinned(targets, not all_pinned)
+        elif chosen == act_remove:
+            self.grid.push_undo()
+            for p in targets:
+                self.grid.remove_piece(p, record_undo=False)
+        else:
+            for action, fn in extra:
+                if chosen == action:
+                    fn(targets)
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +477,7 @@ class _GridView(QGraphicsView):
 # ---------------------------------------------------------------------------
 class SeriesGridWidget(QWidget):
     order_changed = Signal()
+    duplicate_warning = Signal(str)   # تحذير: سلسلة تكررت في نفس اليوم بترتيب يدوي
 
     def __init__(
         self,
@@ -323,6 +502,8 @@ class SeriesGridWidget(QWidget):
         self._bg_items = []
         # كل عنصر: لقطة كاملة لمواضع القطع [(series, row, col, color_hex), ...]
         self._undo_stack: List[list] = []
+        # إجراءات إضافية للقائمة اليمنى: [(نص، دالة تستقبل قائمة القطع المستهدفة)]
+        self.piece_menu_actions: List[Tuple[str, object]] = []
 
         self.header = _TimeHeaderView()
         self.main_view = _GridView(self)
@@ -333,6 +514,7 @@ class SeriesGridWidget(QWidget):
         layout.addWidget(self.header)
         layout.addWidget(self.main_view, stretch=1)
 
+        self.order_changed.connect(self._refresh_conflicts)
         self._recompute_layout()
 
     # ---------------- حساب الأبعاد المتجاوبة ----------------
@@ -540,10 +722,15 @@ class SeriesGridWidget(QWidget):
 
     # ---------------- التراجع ----------------
     def _snapshot_positions(self) -> list:
-        return [(p.series, p.start_row, p.col, p.color.name()) for p in self.pieces]
+        return [(p.series, p.start_row, p.col, p.color.name(), p.pinned) for p in self.pieces]
 
     def push_undo(self):
         self._undo_stack.append(self._snapshot_positions())
+        if len(self._undo_stack) > MAX_UNDO:
+            self._undo_stack.pop(0)
+
+    def _push_snapshot(self, snap: list):
+        self._undo_stack.append(snap)
         if len(self._undo_stack) > MAX_UNDO:
             self._undo_stack.pop(0)
 
@@ -555,8 +742,8 @@ class SeriesGridWidget(QWidget):
             return False
         snap = self._undo_stack.pop()
         self._clear_pieces_silent()
-        for series, row, col, color in snap:
-            self._place(series, row, col, color)
+        for series, row, col, color, pinned in snap:
+            self._place(series, row, col, color, pinned=pinned)
         self.order_changed.emit()
         return True
 
@@ -564,68 +751,234 @@ class SeriesGridWidget(QWidget):
         self._undo_stack.clear()
 
     # ---------------- إدارة القطع ----------------
-    def _next_color(self) -> str:
-        counts = {c: 0 for c in PALETTE}
+    def _color_counts(self) -> Dict[str, int]:
+        counts = {c.upper(): 0 for c in PALETTE}
         for p in self.pieces:
             name = p.color.name().upper()
-            for c in PALETTE:
-                if c.upper() == name:
-                    counts[c] += 1
-        return min(PALETTE, key=lambda c: counts[c])
+            if name in counts:
+                counts[name] += 1
+        return counts
 
-    def _place(self, series: SeriesInfo, row: int, col: int, color: Optional[str] = None) -> Optional[SeriesPieceItem]:
+    @staticmethod
+    def _pick_color(counts: Dict[str, int]) -> str:
+        c = min(PALETTE, key=lambda x: counts[x.upper()])
+        counts[c.upper()] += 1
+        return c
+
+    def _next_color(self) -> str:
+        return self._pick_color(self._color_counts())
+
+    def _place(self, series: SeriesInfo, row: int, col: int, color: Optional[str] = None,
+               pinned: bool = False) -> Optional[SeriesPieceItem]:
         widths = self._widths_for(series)
         if not self._can_place(row, col, widths):
             return None
         piece = SeriesPieceItem(series, self, color or self._next_color())
+        piece.pinned = bool(pinned)
         piece.snap_to(row, col)
         self._mark_occupied(piece, row, col)
         self.main_view.scene().addItem(piece)
         self.pieces.append(piece)
         return piece
 
-    def add_series(self, series: SeriesInfo, prefer_col: Optional[int] = None,
-                   record_undo: bool = True) -> Optional[SeriesPieceItem]:
+    # ---------------- القياسات المساعدة للتعبئة السريعة ----------------
+    def _build_masks(self, occupied: Optional[Dict[Tuple[int, int], int]] = None) -> List[int]:
+        occ = self.occupied if occupied is None else occupied
+        masks = [0] * self.cols
+        for (r, c) in occ:
+            if 0 <= c < self.cols:
+                masks[c] |= 1 << r
+        return masks
+
+    @staticmethod
+    def _rows_by_series(pieces) -> Dict[str, int]:
+        """لكل سلسلة: قناع بتّي بأسطر (أيام) القطع الموجودة لها."""
+        out: Dict[str, int] = {}
+        for p in pieces:
+            key = str(p.series.folder)
+            out[key] = out.get(key, 0) | _row_mask(p.n_cells, p.start_row)
+        return out
+
+    def _occupancy_of(self, pieces) -> Dict[Tuple[int, int], int]:
+        occ: Dict[Tuple[int, int], int] = {}
+        for p in pieces:
+            for cell in self._footprint(p.start_row, p.col, p.row_widths):
+                occ[cell] = id(p)
+        return occ
+
+    # ---------------- الإضافة (بأولوية التعبئة) ----------------
+    def add_series_list(self, series_list, avoid_same_day: bool = True, sort: bool = True,
+                        record_undo: bool = True) -> Tuple[List[SeriesPieceItem], List[str]]:
         """
-        يضيف سلسلة بأول مكان مناسب. إن حُدد prefer_col يجرَّب أولاً، وإن لم يتسع (عرض السلسلة
-        يتجاوز نهاية اللوحة أو العمود ممتلئ) يُبحث عن أي مكان آخر بدل الفشل.
+        يضيف دفعة سلاسل بأولوية التعبئة:
+          1) السلاسل ذات المواد الأكثر أولاً ثم الأقل فالأقل (فرز ثابت).
+          2) لكل سلسلة: أول مكان يتسع لها يبدأ من العمود الأول (السطر الأول فنازلاً)
+             ثم الثاني... وهكذا، فتُملأ الفراغات الصغيرة بين السلاسل أيضاً.
+          3) لا تُضاف السلسلة إن كان في اللوحة قطعة لها تشغل أحد الأيام نفسها (avoid_same_day).
+        يعيد (القطع المضافة، أسماء ما لم يجد مكاناً). الدفعة خطوة تراجع واحدة.
         """
-        widths = self._widths_for(series)
-        max_w = max(widths) if widths else 1
-        spot = None
-        if prefer_col is not None and 0 <= prefer_col and prefer_col + max_w <= self.cols:
-            r = self._find_free_row_in_column(prefer_col, widths)
-            if r is not None:
-                spot = (r, prefer_col)
-        if spot is None:
-            spot = self._find_free_spot(widths)
-        if spot is None:
-            return None
-        if record_undo:
-            self.push_undo()
-        piece = self._place(series, spot[0], spot[1])
-        if piece is not None:
+        items = list(series_list)
+        if sort:
+            items.sort(key=lambda s: -len(s.materials))
+        if not items:
+            return [], []
+        before = self._snapshot_positions()
+        masks = self._build_masks()
+        rows_by = self._rows_by_series(self.pieces) if avoid_same_day else {}
+        counts = self._color_counts()
+        placed: List[SeriesPieceItem] = []
+        failed: List[str] = []
+        for s in items:
+            shape = _shape_of(tuple(self._widths_for(s)))
+            key = str(s.folder)
+            used = rows_by.get(key, 0)
+            bad = _smear_down(used, shape.n) if used else 0
+            spot = _first_fit(shape, masks, self.cols, self.rows, bad)
+            piece = None
+            if spot is not None:
+                r, c = spot
+                piece = self._place(s, r, c, self._pick_color(counts))
+            if piece is None:
+                failed.append(s.display_name)
+                continue
+            _apply_shape(shape, masks, r, c)
+            if avoid_same_day:
+                rows_by[key] = used | _row_mask(shape.n, r)
+            placed.append(piece)
+        if placed:
+            if record_undo:
+                self._push_snapshot(before)
             self.order_changed.emit()
-        return piece
+        return placed, failed
+
+    def add_series(self, series: SeriesInfo, record_undo: bool = True,
+                   avoid_same_day: bool = True) -> Optional[SeriesPieceItem]:
+        placed, _failed = self.add_series_list([series], avoid_same_day=avoid_same_day,
+                                               sort=False, record_undo=record_undo)
+        return placed[0] if placed else None
+
+    def fill_remaining(self, series_list, repeat: bool) -> Tuple[int, int]:
+        """
+        اقتراح تعبئة الفراغات المتبقية من قائمة سلاسل (بنفس أولوية التعبئة).
+        repeat=True: جولات متتالية تضيف نسخة جديدة من كل سلسلة (في أيام مختلفة لا تتقاطع مع نسخها)
+                     حتى لا يتسع شيء.
+        repeat=False: كل سلسلة مرة واحدة فقط، وتُتخطّى السلاسل الموجودة أصلاً في اللوحة.
+        يعيد (عدد القطع المضافة، عدد السلاسل المختلفة المضافة). خطوة تراجع واحدة.
+        """
+        items = [s for s in series_list if s.materials]
+        items.sort(key=lambda s: -len(s.materials))
+        if not repeat:
+            existing = {str(p.series.folder) for p in self.pieces}
+            items = [s for s in items if str(s.folder) not in existing]
+        if not items:
+            return 0, 0
+        before = self._snapshot_positions()
+        masks = self._build_masks()
+        rows_by = self._rows_by_series(self.pieces)
+        counts = self._color_counts()
+        active = [(s, _shape_of(tuple(self._widths_for(s))), str(s.folder)) for s in items]
+        placed_total = 0
+        used_keys = set()
+        budget = self.rows * self.cols + 1     # كل إضافة تستهلك خلية على الأقل
+        while active and budget > 0:
+            next_active = []
+            for s, shape, key in active:
+                used = rows_by.get(key, 0)
+                bad = _smear_down(used, shape.n) if used else 0
+                spot = _first_fit(shape, masks, self.cols, self.rows, bad)
+                if spot is None:
+                    continue          # لن يتسع لاحقاً أيضاً (الفراغ لا يزداد)
+                r, c = spot
+                if self._place(s, r, c, self._pick_color(counts)) is None:
+                    continue
+                _apply_shape(shape, masks, r, c)
+                rows_by[key] = used | _row_mask(shape.n, r)
+                placed_total += 1
+                used_keys.add(key)
+                budget -= 1
+                if repeat:
+                    next_active.append((s, shape, key))
+            active = next_active if repeat else []
+        if placed_total:
+            self._push_snapshot(before)
+            self.order_changed.emit()
+        return placed_total, len(used_keys)
+
+    def free_cell_count(self) -> int:
+        return self.rows * self.cols - len(self.occupied)
 
     def place_series_at(self, series: SeriesInfo, row: int, col: int,
-                        color: Optional[str] = None) -> Optional[SeriesPieceItem]:
+                        color: Optional[str] = None, pinned: bool = False) -> Optional[SeriesPieceItem]:
         """يضع سلسلة عند موضع (سطر، عمود) محدد بالضبط دون أي بحث (لاستعادة ترتيب محفوظ مسبقاً)."""
-        piece = self._place(series, row, col, color)
+        piece = self._place(series, row, col, color, pinned=pinned)
         if piece is not None:
             self.order_changed.emit()
         return piece
 
     def _find_free_spot(self, row_widths: List[int]) -> Optional[Tuple[int, int]]:
-        n_cells = len(row_widths)
-        max_w = max(row_widths) if row_widths else 1
-        if n_cells > self.rows:
-            return None
-        for col in range(0, self.cols - max_w + 1):
-            row = self._find_free_row_in_column(col, row_widths)
-            if row is not None:
-                return row, col
-        return None
+        return _first_fit(_shape_of(tuple(row_widths)), self._build_masks(), self.cols, self.rows)
+
+    # ---------------- التثبيت ----------------
+    def set_pinned(self, pieces, value: bool, record_undo: bool = True):
+        targets = [p for p in pieces if p in self.pieces and p.pinned != value]
+        if not targets:
+            return
+        if record_undo:
+            self.push_undo()
+        for p in targets:
+            p.pinned = value
+            p.update()
+        self.order_changed.emit()
+
+    def pinned_count(self) -> int:
+        return sum(1 for p in self.pieces if p.pinned)
+
+    # ---------------- تكرار السلسلة في نفس اليوم ----------------
+    def _same_day_overlap_rows(self, piece: SeriesPieceItem) -> List[int]:
+        key = str(piece.series.folder)
+        mine = set(range(piece.start_row, piece.start_row + piece.n_cells))
+        overlap = set()
+        for q in self.pieces:
+            if q is piece or str(q.series.folder) != key:
+                continue
+            overlap |= mine & set(range(q.start_row, q.start_row + q.n_cells))
+        return sorted(overlap)
+
+    def _refresh_conflicts(self):
+        groups: Dict[str, List[SeriesPieceItem]] = {}
+        for p in self.pieces:
+            groups.setdefault(str(p.series.folder), []).append(p)
+        flagged = set()
+        for items in groups.values():
+            if len(items) < 2:
+                continue
+            for p in items:
+                if self._same_day_overlap_rows(p):
+                    flagged.add(id(p))
+        for p in self.pieces:
+            want = id(p) in flagged
+            if p.conflict != want:
+                p.conflict = want
+                p.update()
+
+    def conflict_series_names(self) -> List[str]:
+        names: List[str] = []
+        for p in self.pieces:
+            if p.conflict and p.series.display_name not in names:
+                names.append(p.series.display_name)
+        return names
+
+    def _warn_if_same_day(self, piece: SeriesPieceItem):
+        rows = self._same_day_overlap_rows(piece)
+        if not rows:
+            return
+        dates = [(self.start_date + timedelta(days=r)).isoformat() for r in rows]
+        shown = "، ".join(dates[:6]) + (" ..." if len(dates) > 6 else "")
+        self.duplicate_warning.emit(
+            f"⚠ السلسلة «{piece.series.display_name}» صارت مكرّرة في نفس اليوم ({len(rows)} يوم): {shown}\n\n"
+            "هذا مسموح في الترتيب اليدوي، لكن مواد السلسلة ستُبثّ أكثر من مرة في اليوم نفسه. "
+            "القطع المكرّرة محاطة بإطار أحمر في اللوحة."
+        )
 
     def _find_free_row_in_column(self, col: int, row_widths: List[int], ignore=None) -> Optional[int]:
         """
@@ -736,40 +1089,67 @@ class SeriesGridWidget(QWidget):
 
     def randomize_arrangement(self) -> List[str]:
         """
-        يعيد ترتيب كل السلاسل الموجودة حالياً بشكل عشوائي بلا فراغات، مع تفضيل الأعمدة
-        الأقل امتلاءً. العملية ذرّية: إن تعذّر وضع أي سلسلة يبقى الترتيب الحالي كما هو
-        تماماً ويُعاد أسماء السلاسل التي لم تتسع. وعند النجاح يمكن التراجع عنها (Ctrl+Z).
+        يعيد ترتيب السلاسل غير المثبّتة عشوائياً: تُخلط ثم تُوضع واحدة واحدة في أول مكان يتسع لها
+        (عموداً عموداً من الأول، فتُملأ الفراغات الصغيرة)، دون تكرار سلسلة في نفس اليوم.
+        السلاسل المثبّتة تبقى بمكانها وتُعامَل كعوائق. العملية ذرّية: إن تعذّر وضع أي سلسلة يبقى
+        الترتيب الحالي كما هو ويعاد أسماء ما لم يتسع. وعند النجاح يمكن التراجع (Ctrl+Z).
         """
-        items = [(p.series, p.color.name()) for p in self.pieces]
-        random.shuffle(items)
+        pinned = [p for p in self.pieces if p.pinned]
+        movable = [p for p in self.pieces if not p.pinned]
+        base_items = [(p.series, p.color.name()) for p in movable]
+        base_masks = self._build_masks(self._occupancy_of(pinned))
+        base_rows = self._rows_by_series(pinned)
 
-        heights = [0] * self.cols
+        # كل محاولة سريعة جداً (أجزاء من الألف من الثانية)، فنجرّب عدة خلطات عشوائية
+        # ونأخذ أول نجاح كامل؛ وإلا نُبقي الأقل إخفاقاً لعرض أسمائه.
+        deadline = time.monotonic() + 1.5
+        best_failed: Optional[List[str]] = None
         placements = []
         failed: List[str] = []
-        for series, color in items:
-            widths = self._widths_for(series)
-            n_cells = len(widths)
-            max_w = max(widths) if widths else 1
-            candidates = [
-                c for c in range(0, self.cols - max_w + 1)
-                if max(heights[c:c + max_w]) + n_cells <= self.rows
-            ]
-            if not candidates:
-                failed.append(series.display_name)
-                continue
-            candidate_heights = {c: max(heights[c:c + max_w]) for c in candidates}
-            min_height = min(candidate_heights.values())
-            col = random.choice([c for c, h in candidate_heights.items() if h == min_height])
-            row = min_height
-            placements.append((series, row, col, color))
-            for c in range(col, col + max_w):
-                heights[c] = row + n_cells
+        for _attempt in range(60):
+            items = list(base_items)
+            random.shuffle(items)
+            masks = list(base_masks)
+            rows_by = dict(base_rows)
+            placements = []
+            failed = []
+            for series, color in items:
+                shape = _shape_of(tuple(self._widths_for(series)))
+                key = str(series.folder)
+                used = rows_by.get(key, 0)
+                bad = _smear_down(used, shape.n) if used else 0
+                spot = _first_fit(shape, masks, self.cols, self.rows, bad)
+                if spot is None:
+                    failed.append(series.display_name)
+                    continue
+                r, c = spot
+                _apply_shape(shape, masks, r, c)
+                rows_by[key] = used | _row_mask(shape.n, r)
+                placements.append((series, r, c, color))
+            if not failed:
+                break
+            if best_failed is None or len(failed) < len(best_failed):
+                best_failed = failed
+            if time.monotonic() > deadline:
+                break
+        else:
+            failed = best_failed or failed
+        if failed and best_failed is not None:
+            failed = best_failed
 
         if failed:
             return failed
 
         self.push_undo()
-        self._clear_pieces_silent()
+        scene = self.main_view.scene()
+        for p in movable:
+            if p.scene() is scene:
+                scene.removeItem(p)
+        self.pieces = list(pinned)
+        self.occupied = {}
+        self.column_heights = [0] * self.cols
+        for p in pinned:
+            self._mark_occupied(p, p.start_row, p.col)
         for series, row, col, color in placements:
             self._place(series, row, col, color)
         self.order_changed.emit()
@@ -801,6 +1181,7 @@ class SeriesGridWidget(QWidget):
         piece.snap_to(row, col)
         self._mark_occupied(piece, row, col)
         self.order_changed.emit()
+        self._warn_if_same_day(piece)
 
     # ---------------- الاستعلام عن الترتيب الناتج ----------------
     def get_ordered_series(self) -> List[SeriesInfo]:
