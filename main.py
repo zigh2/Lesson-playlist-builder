@@ -47,6 +47,7 @@ from ui_kit import (
     page_layout, make_page, screen_fraction_height, ElidedLabel, LineInfoPanel, SIDE_W,
 )
 from table_export import export_table_dialog
+from table_hover import install_on_all
 from about import build_about_html
 from exclusions import set_excluded_filenames, get_excluded_filenames
 
@@ -395,6 +396,7 @@ class MainWindow(QMainWindow):
         self.evening_file_edit.pathChanged.connect(lambda *_: self._ov_timer.start())
 
         self._wire_invalidation()
+        install_on_all(self)
         self.load_settings()
         self._loading = False
         QTimer.singleShot(400, self._offer_restore)

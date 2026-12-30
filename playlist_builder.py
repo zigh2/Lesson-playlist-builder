@@ -590,6 +590,20 @@ class DailyScheduleBuilder:
         except OSError:
             return False
 
+    _ILLEGAL_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+    @classmethod
+    def dest_file_name(cls, order: int, safe_role: str, src, max_len: int = 180) -> str:
+        """0018_درس_<اسم الملف الأصلي>.mp3 : الاسم الحالي ثم اسم الملف الأصلي (بلا امتداده) في النهاية."""
+        src = Path(src)
+        suffix = src.suffix
+        stem = cls._ILLEGAL_NAME_CHARS.sub("_", src.stem).strip(" .")
+        head = f"{order:04d}_{safe_role}"
+        room = max_len - len(head) - 1 - len(suffix)
+        if stem and room > 8:
+            return f"{head}_{stem[:room].rstrip(' .')}{suffix}"
+        return f"{head}{suffix}"
+
     def copy_day_to_output(
         self, day, result: BuildResult, output_root: Path,
         progress: Optional[ProgressFn] = None,
@@ -613,7 +627,7 @@ class DailyScheduleBuilder:
             if cancel and cancel():
                 break
             safe_role = role.split("-")[0].replace(" ", "_")
-            dest_name = f"{order:04d}_{safe_role}{Path(src).suffix}"
+            dest_name = self.dest_file_name(order, safe_role, src)
             dest_path = day_folder / dest_name
             tmp_path = day_folder / (dest_name + ".part")
             try:

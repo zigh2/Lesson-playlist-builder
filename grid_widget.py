@@ -132,7 +132,7 @@ def name_pixel_size(cw: float, ch: float) -> int:
 
 
 def draw_series_name(painter: QPainter, name: str, row_widths: List[int], max_w: int,
-                     cw: float, ch: float):
+                     cw: float, ch: float, backdrop: bool = False):
     """يرسم اسم السلسلة أفقياً داخل صفوف القطعة (محاذاة لليمين، السطر i داخل الصف i)."""
     px = name_pixel_size(cw, ch)
     if px < 7 or not row_widths:
@@ -146,11 +146,19 @@ def draw_series_name(painter: QPainter, name: str, row_widths: List[int], max_w:
     f.setPixelSize(px)
     painter.setFont(f)
     painter.setLayoutDirection(Qt.RightToLeft)
-    flags = int(Qt.AlignRight | Qt.AlignVCenter | Qt.TextSingleLine)
+    flags = int(Qt.AlignRight | Qt.AlignAbsolute | Qt.AlignVCenter | Qt.TextSingleLine)
+    fm = QFontMetricsF(f)
     for i, line in enumerate(lines):
         row_w = row_widths[i]
         x0 = (max_w - row_w) * cw
         rect = QRectF(x0 + _NAME_PAD, i * ch + 1, row_w * cw - 2 * _NAME_PAD, ch - 2)
+        if backdrop:  # قطعة مثبّتة (خلفية مخطّطة): شريط داكن خلف النص ليبقى مقروءاً
+            tw = min(fm.horizontalAdvance(line) + 8, rect.width() + 2)
+            th = min(fm.height() + 2, ch - 2)
+            pill = QRectF(rect.right() - tw + 2, rect.center().y() - th / 2, tw, th)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 175))
+            painter.drawRoundedRect(pill, 3, 3)
         painter.setPen(_NAME_SHADOW)
         painter.drawText(rect.translated(1, 1), flags, line)
         painter.setPen(QColor("#ffffff"))
@@ -308,6 +316,7 @@ class SeriesPieceItem(QGraphicsObject):
         self.start_row = 0
         self.col = 0
         self.pinned = False      # مثبّتة: تُستثنى من الترتيب العشوائي
+        self.dup_hl = False      # تظليل مؤقت لنسخ سلسلة مكرّرة عند المرور فوق إحداها
         self.conflict = False    # مكرّرة في نفس اليوم مع قطعة أخرى لنفس السلسلة (ترتيب يدوي)
         self._press_offset = QPointF(0, 0)
 
@@ -359,6 +368,10 @@ class SeriesPieceItem(QGraphicsObject):
                 painter.setPen(QPen(contrast, 1.6, Qt.DashLine))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 3, 3)
+            if self.dup_hl:
+                painter.setPen(QPen(QColor("#fff200"), 3))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 3, 3)
 
         if self.conflict:
             painter.setPen(QPen(QColor("#ff2d2d"), 3))
@@ -377,7 +390,7 @@ class SeriesPieceItem(QGraphicsObject):
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(QRectF(0, 0, full_w, ch * self.n_cells), 4, 4)
 
-        draw_series_name(painter, self.series.display_name, self.row_widths, max_w, cw, ch)
+        draw_series_name(painter, self.series.display_name, self.row_widths, max_w, cw, ch, backdrop=self.pinned)
 
     # -- الموضع ------------------------------------------------------------
     def snap_to(self, row: int, col: int):
@@ -584,6 +597,10 @@ class _LineHoverMixin:
         self.main_view.verticalScrollBar().valueChanged.connect(lambda *_: self.hl_refresh_from_cursor())
 
     # ---- المؤشر ----
+    def _hl_on_series(self, series) -> int:
+        """خطّاف: يُستدعى مع السلسلة تحت الفأرة (أو None) ويعيد عدد نسخها في اللوحة."""
+        return 0
+
     def hl_refresh_from_cursor(self):
         mv = self.main_view
         vp = mv.viewport()
@@ -647,9 +664,13 @@ class _LineHoverMixin:
         self._hl_update_overlays()
         self.header.set_highlight(self._hv_col, self._sel_line[1] if self._sel_line and self._sel_line[0] == "col" else -1)
         name = ""
+        ser = None
         if self._hv_row >= 0 and self._hv_col >= 0:
             ser = self._hl_series_at(self._hv_row, self._hv_col)
             name = ser.display_name if ser is not None else ""
+        copies = self._hl_on_series(ser)
+        if copies > 1:
+            name += f"   — مكرّرة {copies} مرات"
         if name != self._last_hover_name:
             self._last_hover_name = name
             self.hover_series_changed.emit(name)
@@ -923,6 +944,17 @@ class SeriesGridWidget(_LineHoverMixin, QWidget):
     def _hl_dims(self):
         return self.rows, self.cols
 
+    def _hl_on_series(self, series) -> int:
+        key = str(series.folder) if series is not None else None
+        group = [p for p in self.pieces if key is not None and str(p.series.folder) == key]
+        want = len(group) > 1
+        for p in self.pieces:
+            flag = want and str(p.series.folder) == key
+            if p.dup_hl != flag:
+                p.dup_hl = flag
+                p.update()
+        return len(group)
+
     def _hl_pieces_by_id(self):
         return {id(p): p for p in self.pieces}
 
@@ -1112,6 +1144,14 @@ class SeriesGridWidget(_LineHoverMixin, QWidget):
         self._undo_stack.clear()
 
     # ---------------- إدارة القطع ----------------
+    def _series_color(self, series: SeriesInfo) -> Optional[str]:
+        """لون سلسلة موجودة في اللوحة سلفاً (كل نسخ السلسلة تأخذ اللون نفسه)."""
+        key = str(series.folder)
+        for p in self.pieces:
+            if str(p.series.folder) == key:
+                return p.color.name()
+        return None
+
     def _color_counts(self) -> Dict[str, int]:
         counts = {c.upper(): 0 for c in PALETTE}
         for p in self.pieces:
@@ -1134,7 +1174,7 @@ class SeriesGridWidget(_LineHoverMixin, QWidget):
         widths = self._widths_for(series)
         if not self._can_place(row, col, widths):
             return None
-        piece = SeriesPieceItem(series, self, color or self._next_color())
+        piece = SeriesPieceItem(series, self, self._series_color(series) or color or self._next_color())
         piece.pinned = bool(pinned)
         piece.snap_to(row, col)
         self._mark_occupied(piece, row, col)
@@ -1643,9 +1683,10 @@ class _PreviewGridView(QGraphicsView):
 class _NameItem(QGraphicsItem):
     """اسم السلسلة (نص أفقي ملتف) فوق قطعة في لوحة 24 ساعة."""
 
-    def __init__(self, name: str, row_widths: List[int], cw: float, ch: float):
+    def __init__(self, name: str, row_widths: List[int], cw: float, ch: float, pinned: bool = False):
         super().__init__()
         self.name, self.row_widths, self.cw, self.ch = name, row_widths, cw, ch
+        self.pinned = pinned
         self.max_w = max(row_widths)
         self.setAcceptedMouseButtons(Qt.NoButton)
 
@@ -1653,7 +1694,7 @@ class _NameItem(QGraphicsItem):
         return QRectF(0, 0, self.cw * self.max_w, self.ch * len(self.row_widths))
 
     def paint(self, painter, option, widget=None):
-        draw_series_name(painter, self.name, self.row_widths, self.max_w, self.cw, self.ch)
+        draw_series_name(painter, self.name, self.row_widths, self.max_w, self.cw, self.ch, backdrop=self.pinned)
 
 
 class Preview24hGridWidget(_LineHoverMixin, QWidget):
@@ -1913,7 +1954,7 @@ class Preview24hGridWidget(_LineHoverMixin, QWidget):
                 rect.setZValue(1)
                 if idx == 0:
                     widths = [max(1, min(rw, cols - col)) for rw in piece.row_widths]
-                    name_item = _NameItem(piece.series.display_name, widths, self.cell_width, self.cell_height)
+                    name_item = _NameItem(piece.series.display_name, widths, self.cell_width, self.cell_height, piece.pinned)
                     name_item.setPos((cols - col - max(widths)) * self.cell_width, row * self.cell_height)
                     name_item.setZValue(2)
                     scene.addItem(name_item)

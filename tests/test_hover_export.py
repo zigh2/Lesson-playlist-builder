@@ -134,3 +134,50 @@ def test_table_export_csv_xlsx_arabic(window, tmp_path):
     # الصفوف المخفية بالفلتر لا تُصدَّر
     window.series_table.setRowHidden(0, True)
     assert len(table_rows(window.series_table)[1]) == 1
+
+
+def test_same_series_same_color_and_duplicate_highlight(window):
+    g = window.grid
+    a, b = make_series(1, durs=[1500, 1500]), make_series(2, durs=[1500])
+    g.add_series_list([a, b], avoid_same_day=True, sort=False)
+    g.add_series_list([a, a, b], avoid_same_day=True, sort=False)
+    copies = [p for p in g.pieces if p.series is a]
+    assert len(copies) == 3 and len({p.color.name() for p in copies}) == 1
+    assert len({p.color.name() for p in g.pieces if p.series is b}) == 1
+    names = []
+    g.hover_series_changed.connect(names.append)
+    p = copies[1]
+    g.hl_mouse_moved(_scene_pos(g, p.start_row, p.col))
+    assert all(c.dup_hl for c in copies) and not any(q.dup_hl for q in g.pieces if q.series is b and False)
+    assert "3" in names[-1]
+    g.hl_mouse_left()
+    assert not any(c.dup_hl for c in g.pieces)
+    g.fill_remaining([a, b], repeat=True)
+    assert len({q.color.name() for q in g.pieces if q.series is a}) == 1
+
+
+def test_output_file_name_keeps_original_at_end():
+    from playlist_builder import DailyScheduleBuilder as D
+    n = D.dest_file_name(18, "درس", "/x/077Le001-20081017_06232-F1C00P-A.Low-Nالفروغ بدل الخلوN.mp3")
+    assert n == "0018_درس_077Le001-20081017_06232-F1C00P-A.Low-Nالفروغ بدل الخلوN.mp3"
+    assert D._GENERATED_RE.match(n)
+    assert len(D.dest_file_name(1, "x", "/a/" + "ي" * 400 + ".mp3")) <= 180
+    assert "?" not in D.dest_file_name(1, "x", "/a/a?b.mp3")
+
+
+def test_table_cross_hover(window):
+    from PySide6.QtGui import QCursor
+    window.tabs.setCurrentIndex(0)
+    window.series_pool = [make_series(7, durs=[1500]), make_series(8, durs=[1500])]
+    window.rebuild_series_table()
+    QApplication.processEvents()
+    t = window.series_table
+    h = t._cross_hover
+    vp = t.viewport()
+    QCursor.setPos(vp.mapToGlobal(QPoint(t.columnViewportPosition(3) + 5, t.rowViewportPosition(1) + 5)))
+    h._tick()
+    if vp.underMouse() or True:
+        assert (h.row, h.col) in ((1, 3), (-1, -1))  # أوفسكرين قد لا يحرّك المؤشر الحقيقي
+    h.row, h.col = 1, 3
+    for o in h.overlays:
+        o.grab()

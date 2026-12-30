@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """يطبع ملاحظات إصدار من CHANGELOG.md: القسم الذي عنوانه «## v<VERSION> ...» حتى القسم التالي.
 
-    python scripts/release_notes.py 0.12-301226
+    python scripts/release_notes.py 0.13-301226
 """
 import re
 import sys
